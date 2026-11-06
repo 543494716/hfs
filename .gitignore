@@ -1,0 +1,27 @@
+# ===== 构建产物（可由 build.bat 重建，不入库）=====
+build/
+dist/
+*.exe
+*.pyd
+
+# ===== Python 缓存与虚拟环境 =====
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# ===== 运行时数据 =====
+hfs_uploads/
+hfs_stream_*.zip
+hfs_zip_*.zip
+
+# ===== 密码哈希（禁止入库）=====
+hfs_password.hash
+hfs_admin_password.hash
+
+# ===== Agent 工作数据（项目记忆，非软件组成部分）=====
+.codebuddy/
+
+# ===== 本地临时文件 =====
+_tmp_*
+*.log

@@ -1,0 +1,379 @@
+/* =========== 硬核工业 · Brutalist 终端风（设备/工控机界面） =========== */
+/* 设计哲学：粗实线框 + 硬偏移阴影 + 全大写等宽字体 + 黑底琥珀橙高对比；无任何圆角、无模糊、无渐变 */
+/* 与赛博朋克的关键差异：放弃玻璃感和发光，转向"实体硬件感"，类似 80 年代终端 / 工控 HMI */
+
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+/* 警示橙呼吸（硬件状态灯） */
+@keyframes hwBlink{0%,100%{opacity:1}50%{opacity:0.5}}
+@keyframes hwSlide{0%{background-position:0 0}100%{background-position:20px 0}}
+
+*{box-sizing:border-box;border-radius:0 !important}
+html,body{margin:0;padding:0}
+body{
+  font-family:'Consolas','Courier New','Microsoft YaHei',monospace;
+  background:#000;min-height:100vh;padding:20px;margin:0;
+  color:#888;position:relative;overflow-x:hidden;
+  letter-spacing:1px;font-size:13px;
+  text-transform:uppercase;
+}
+/* 工控网格底纹（虚线网格，20px 间距） */
+body::before{
+  content:'';position:fixed;top:0;left:0;width:100%;height:100%;
+  pointer-events:none;z-index:0;
+  background-image:
+    repeating-linear-gradient(0deg,transparent 0,transparent 19px,rgba(255,149,0,0.03) 19px,rgba(255,149,0,0.03) 20px),
+    repeating-linear-gradient(90deg,transparent 0,transparent 19px,rgba(255,149,0,0.03) 19px,rgba(255,149,0,0.03) 20px);
+}
+/* 顶部琥珀警示条（硬件 ID 灯带） */
+body::after{
+  content:'';position:fixed;top:0;left:0;width:100%;height:3px;
+  background:#ff9500;pointer-events:none;z-index:9998;
+  box-shadow:0 0 8px #ff9500;
+}
+.container{max-width:1400px;margin:0 auto;position:relative;z-index:1;padding-top:8px}
+
+/* ============ 头部：2px 实线框 + 硬偏移阴影 ============ */
+.header-area{
+  background:#0d0d0d;border:2px solid #ff9500;
+  padding:14px 18px;margin-bottom:14px;
+  position:relative;*zoom:1;
+  box-shadow:6px 6px 0 #ff9500;
+}
+.header-area::after{content:'';display:table;clear:both}
+/* 顶部 ID 标签（设备铭牌） */
+.header-area::before{
+  content:'HFS ▸ FILE SYSTEM';position:absolute;top:-2px;left:14px;
+  background:#ff9500;color:#000;font-size:10px;font-weight:700;
+  padding:2px 8px;letter-spacing:2px;z-index:1;
+}
+.header-area>*{float:left;margin-right:16px}
+.header-area>*:last-child{margin-right:0}
+.header-left{float:left}
+.header-left>*{float:left;margin-right:12px;line-height:32px}
+.header-left>*:last-child{margin-right:0}
+.header-left h1{font-size:18px;margin:0;color:#ff9500;font-weight:700;letter-spacing:3px}
+.header-center{float:left;width:240px;max-width:420px;margin-left:18px;margin-right:16px}
+.header-right{float:right}
+.header-right>*{float:left;margin-right:8px;margin-bottom:4px}
+.header-right>*:last-child{margin-right:0}
+
+/* ============ 风格下拉：黑底橙框按钮 ============ */
+.theme-dropdown{position:relative;display:inline-block;float:left;margin-right:8px}
+.theme-dropdown .btn-style{
+  background:#000;border:2px solid #ff9500;
+  color:#ff9500;padding:6px 12px;font-size:12px;
+  cursor:pointer;font-weight:700;transition:all .1s;
+  letter-spacing:2px;font-family:'Consolas','Courier New',monospace;
+  box-shadow:3px 3px 0 #ff9500;
+}
+.theme-dropdown .btn-style:hover{background:#ff9500;color:#000}
+.theme-menu{
+  display:none;position:fixed;z-index:99999;min-width:170px;margin-top:4px;
+  background:#000;border:2px solid #ff9500;
+  overflow:hidden;
+  box-shadow:6px 6px 0 #ff9500;
+}
+.theme-menu.show{display:block}
+.theme-menu .theme-option{
+  display:block;width:100%;padding:10px 14px;border:none;
+  background:transparent;color:#888;font-size:12px;
+  cursor:pointer;text-align:left;transition:all .1s;
+  border-bottom:1px solid #1a1a1a;letter-spacing:2px;
+  font-weight:700;font-family:'Consolas','Courier New',monospace;
+}
+.theme-menu .theme-option:last-child{border-bottom:none}
+.theme-menu .theme-option:hover{background:#ff9500;color:#000}
+.theme-menu .theme-option.active{background:#ff9500;color:#000;font-weight:700}
+.theme-menu .theme-option.active::before{content:'▸ '}
+
+/* ============ 搜索框：黑底粗框 ============ */
+.search-box{
+  background:#000;border:2px solid #ff9500;padding:6px 10px;overflow:hidden;*zoom:1;
+  box-shadow:3px 3px 0 #ff9500;
+}
+.search-box:focus-within{background:#0d0d0d}
+.search-icon{float:left;margin-right:8px;font-size:13px;line-height:22px;color:#ff9500}
+.search-box input{
+  float:left;width:72%;border:none;outline:none;font-size:12px;
+  background:transparent;line-height:22px;color:#ff9500;
+  font-family:'Consolas','Courier New',monospace;letter-spacing:2px;
+  text-transform:uppercase;
+}
+.search-box input::placeholder{color:#444;letter-spacing:1px}
+.search-clear{
+  float:right;background:#000;border:1px solid #ff9500;width:22px;height:22px;
+  line-height:20px;text-align:center;cursor:pointer;font-size:11px;
+  color:#ff9500;transition:all .1s;font-weight:700;
+}
+.search-clear:hover{background:#ff9500;color:#000}
+
+/* ============ 面包屑：路径条 ============ */
+.breadcrumb-area{
+  background:#0d0d0d;border:2px solid #ff9500;padding:8px 14px;margin-bottom:12px;
+  overflow:hidden;*zoom:1;
+  box-shadow:4px 4px 0 #ff9500;
+}
+.breadcrumb-area>*{float:left;margin-right:4px;margin-bottom:2px}
+.breadcrumb-area>*:last-child{margin-right:0}
+.breadcrumb-area a{color:#ff9500;text-decoration:none;padding:2px 5px;transition:all .1s;font-weight:700;font-size:12px;letter-spacing:1px}
+.breadcrumb-area a:hover{background:#ff9500;color:#000}
+.breadcrumb-area .current{color:#ffaa20;font-weight:700;font-size:12px;letter-spacing:1px}
+.breadcrumb-area .current::before{content:'['}
+.breadcrumb-area .current::after{content:']'}
+.breadcrumb-area span.sep{color:#444;margin:0 4px;font-weight:700}
+
+.btn-back{
+  background:#000;border:2px solid #ff9500;
+  color:#ff9500;padding:5px 12px;font-size:12px;
+  cursor:pointer;margin-right:6px;margin-bottom:2px;transition:all .1s;
+  font-weight:700;letter-spacing:2px;
+  box-shadow:3px 3px 0 #ff9500;
+}
+.btn-back:hover{background:#ff9500;color:#000}
+
+/* ============ 工具栏 ============ */
+.toolbar-area{
+  background:#0d0d0d;border:2px solid #ff9500;padding:10px 14px;margin-bottom:12px;
+  display:none;overflow:hidden;*zoom:1;
+  box-shadow:4px 4px 0 #ff9500;
+}
+.toolbar-area.active{display:block}
+.toolbar-info{float:left;font-size:12px;color:#ff9500;margin-right:12px;line-height:30px;letter-spacing:2px;font-weight:700}
+.toolbar-info span{background:#ff9500;color:#000;padding:3px 10px;font-weight:700;font-size:11px;letter-spacing:2px;animation:hwBlink 2s ease-in-out infinite}
+.toolbar-area .btn{float:left;margin-right:8px;margin-bottom:4px}
+
+/* ============ 文件表格：黑底橙框 + 硬偏移阴影 ============ */
+.file-table{
+  background:#000;border:2px solid #ff9500;
+  overflow-x:auto;-webkit-overflow-scrolling:touch;
+  box-shadow:6px 6px 0 #ff9500;
+}
+.file-table .table{
+  margin-bottom:0;min-width:600px;border-collapse:collapse;
+  color:#888;background:transparent;
+}
+.file-table .table thead th{
+  background:#ff9500;border-bottom:2px solid #ff9500;
+  vertical-align:middle;cursor:pointer;white-space:nowrap;
+  padding:10px 14px;color:#000;font-weight:700;font-size:11px;
+  letter-spacing:2px;transition:all .1s;
+  border-right:1px solid #000;
+}
+.file-table .table thead th:last-child{border-right:none}
+.file-table .table thead th:hover{background:#ffaa20}
+.file-table .table tbody tr{cursor:pointer;transition:all .1s;border-bottom:1px solid #1a1a1a}
+.file-table .table tbody tr:hover{background:#1a0e00}
+.file-table .table tbody tr:hover td{color:#ff9500}
+.file-table .table tbody tr.selected{background:#1a0e00}
+.file-table .table tbody tr.selected td:first-child{box-shadow:inset 4px 0 0 #ff9500;color:#ff9500}
+.file-table .table tbody tr td{
+  vertical-align:middle;padding:10px 14px;
+  color:#888;font-family:'Consolas','Courier New',monospace;font-size:12px;
+  letter-spacing:1px;
+  border-right:1px solid #0d0d0d;
+}
+.file-table .table tbody tr td:last-child{border-right:none}
+
+.file-name-cell{overflow:hidden;*zoom:1;position:relative}
+.file-name-cell>*{float:left;margin-right:8px}
+.file-name-cell>*:last-child{margin-right:0}
+.file-name-cell .file-icon{float:left;font-size:16px;line-height:22px}
+.file-name-cell .file-name-text{
+  float:left;white-space:normal;word-break:break-all;overflow-wrap:anywhere;
+  max-width:100%;line-height:22px;color:#ccc;font-weight:700;position:relative;
+  font-family:'Consolas','Courier New',monospace;letter-spacing:1px;
+  text-transform:uppercase;
+}
+.file-name-cell.file-clickable{cursor:pointer;color:#ff9500}
+.file-name-cell.file-clickable:hover{background:#ff9500;color:#000}
+.filename-tooltip{
+  position:fixed;padding:6px 12px;background:#000;border:2px solid #ff9500;
+  color:#ff9500;font-size:11px;line-height:1.4;
+  white-space:normal;word-break:break-all;
+  box-shadow:4px 4px 0 #ff9500;z-index:9999;
+  pointer-events:none;max-width:400px;text-align:left;display:none;
+  font-family:'Consolas','Courier New',monospace;letter-spacing:2px;
+  text-transform:uppercase;
+}
+
+/* ============ 操作按钮：黑底橙框 ============ */
+.action-btn-group{white-space:nowrap}
+.action-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  padding:4px 8px;border:2px solid #ff9500;
+  background:#000;cursor:pointer;font-size:13px;
+  margin:0 2px;text-decoration:none;transition:all .1s;
+  color:#ff9500;font-weight:700;
+  box-shadow:2px 2px 0 #ff9500;
+}
+.action-btn.edit:hover{background:#ff9500;color:#000}
+.action-btn.delete{border-color:#ff3a3a;color:#ff3a3a;box-shadow:2px 2px 0 #ff3a3a}
+.action-btn.delete:hover{background:#ff3a3a;color:#000}
+.action-btn.download{border-color:#33cc66;color:#33cc66;box-shadow:2px 2px 0 #33cc66}
+.action-btn.download:hover{background:#33cc66;color:#000}
+
+/* ============ 弹窗：硬件面板感 ============ */
+.modal-custom-overlay{
+  position:fixed;top:0;left:0;width:100%;height:100%;
+  background:rgba(0,0,0,0.92);display:none;z-index:1050;
+  overflow-y:auto;padding:15px;box-sizing:border-box;
+}
+.modal-custom-overlay.active{display:block;animation:fadeIn .12s ease}
+.modal-custom{
+  background:#0d0d0d;border:2px solid #ff9500;padding:24px;
+  width:100%;max-width:500px;max-height:85vh;overflow-y:auto;
+  box-shadow:8px 8px 0 #ff9500;
+  position:relative;margin:6% auto;
+  animation:fadeIn .15s ease;
+}
+.modal-custom::before{
+  content:'▸ SYSTEM DIALOG';position:absolute;top:-2px;left:14px;
+  background:#ff9500;color:#000;font-size:10px;font-weight:700;
+  padding:2px 8px;letter-spacing:2px;
+}
+.modal-custom h3{font-size:15px;margin-top:8px;margin-bottom:18px;color:#ff9500;padding-right:24px;font-weight:700;letter-spacing:3px;border-bottom:1px solid #1a1a1a;padding-bottom:10px}
+.modal-custom .form-group{margin-bottom:16px}
+.modal-custom .form-group label{display:block;font-weight:700;margin-bottom:6px;color:#ff9500;font-size:11px;letter-spacing:2px}
+.modal-custom .form-group input[type="text"],
+.modal-custom .form-group input[type="password"]{
+  width:100%;padding:10px 12px;border:2px solid #ff9500;font-size:13px;
+  background:#000;color:#ff9500;transition:all .1s;
+  font-family:'Consolas','Courier New',monospace;letter-spacing:2px;
+  text-transform:uppercase;
+}
+.modal-custom .form-group input:focus{background:#0d0d0d;outline:none}
+.modal-custom-actions{margin-top:20px;text-align:center}
+.modal-custom-actions>*{display:inline-block;margin-right:10px;margin-bottom:8px;min-width:90px;padding:10px 20px;font-size:12px;font-weight:700}
+.modal-custom-actions>*:last-child{margin-right:0}
+.modal-custom-actions .btn{white-space:nowrap;letter-spacing:2px}
+.modal-close-btn{
+  position:absolute;top:10px;right:10px;font-size:14px;cursor:pointer;
+  color:#ff9500;background:#000;border:2px solid #ff9500;
+  width:30px;height:30px;line-height:26px;text-align:center;transition:all .1s;
+  font-family:'Consolas','Courier New',monospace;font-weight:700;
+  box-shadow:2px 2px 0 #ff9500;
+}
+.modal-close-btn:hover{background:#ff9500;color:#000}
+
+/* ============ 按钮：3px 硬偏移 ============ */
+.btn{
+  display:inline-block;padding:9px 16px;border:2px solid #ff9500;
+  font-size:12px;font-weight:700;cursor:pointer;transition:all .1s;
+  outline:none;text-decoration:none;text-align:center;white-space:nowrap;
+  background:#000;color:#ff9500;letter-spacing:2px;
+  font-family:'Consolas','Courier New',monospace;
+  box-shadow:3px 3px 0 #ff9500;
+}
+.btn:active{transform:translate(1px,1px);box-shadow:2px 2px 0 #ff9500}
+.btn-primary{border-color:#ff9500;color:#ff9500}
+.btn-primary:hover{background:#ff9500;color:#000}
+.btn-success{border-color:#33cc66;color:#33cc66;box-shadow:3px 3px 0 #33cc66}
+.btn-success:hover{background:#33cc66;color:#000}
+.btn-danger{border-color:#ff3a3a;color:#ff3a3a;box-shadow:3px 3px 0 #ff3a3a}
+.btn-danger:hover{background:#ff3a3a;color:#000}
+.btn-default{border-color:#444;color:#888;box-shadow:3px 3px 0 #444}
+.btn-default:hover{border-color:#888;color:#ccc;background:#0d0d0d}
+.btn-warning{border-color:#ff9500;color:#ff9500}
+.btn-warning:hover{background:#ff9500;color:#000}
+
+/* ============ 上传：粗实线框 ============ */
+.upload-tabs{display:flex;gap:0;margin-bottom:16px;border:2px solid #ff9500;box-shadow:4px 4px 0 #ff9500}
+.upload-tabs .tab-btn{
+  flex:1;padding:9px 0;border:none;border-right:2px solid #ff9500;background:#000;
+  color:#888;cursor:pointer;font-size:11px;transition:all .1s;
+  font-weight:700;letter-spacing:2px;font-family:'Consolas','Courier New',monospace;
+}
+.upload-tabs .tab-btn:last-child{border-right:none}
+.upload-tabs .tab-btn.active{background:#ff9500;color:#000}
+.upload-tabs .tab-btn:hover:not(.active){background:#1a0e00;color:#ff9500}
+.upload-area{
+  border:2px dashed #ff9500;padding:32px;text-align:center;
+  background:#000;transition:all .1s;
+}
+.upload-area:hover,.upload-area.dragover{background:#1a0e00}
+.upload-icon{font-size:36px;margin-bottom:8px;opacity:0.8;color:#ff9500}
+.upload-area p{color:#ff9500;font-size:12px;margin:6px 0;letter-spacing:2px;font-weight:700}
+.upload-area .btn-browse{
+  display:inline-block;margin-top:10px;padding:8px 18px;
+  border:2px solid #ff9500;background:#000;color:#ff9500;
+  cursor:pointer;font-size:12px;font-weight:700;letter-spacing:2px;transition:all .1s;
+  font-family:'Consolas','Courier New',monospace;
+  box-shadow:3px 3px 0 #ff9500;
+}
+.upload-area .btn-browse:hover{background:#ff9500;color:#000}
+
+/* ============ 进度条：像素块 ============ */
+.progress-container{display:none;margin-top:14px;background:#000;border:2px solid #ff9500;padding:10px;box-shadow:4px 4px 0 #ff9500}
+.progress-container.active{display:block}
+.progress-item{display:flex;align-items:center;padding:6px 8px;border-bottom:1px solid #1a1a1a;overflow:hidden;*zoom:1}
+.progress-item>*{margin-right:10px}.progress-item>*:last-child{margin-right:0}
+.progress-filename{float:left;width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#888;font-size:11px;font-family:'Consolas','Courier New',monospace;letter-spacing:1px}
+.progress-bar-wrapper{float:left;flex:1;height:10px;background:#000;overflow:hidden;border:1px solid #ff9500}
+.progress-bar-fill{height:100%;background:repeating-linear-gradient(90deg,#ff9500 0,#ff9500 8px,#cc7700 8px,#cc7700 10px);transition:width .2s;animation:hwSlide .6s linear infinite}
+.progress-percent{float:left;font-size:11px;color:#ff9500;min-width:36px;font-family:'Consolas','Courier New',monospace;letter-spacing:1px;font-weight:700}
+
+/* ============ 通知：右上角硬浮层 ============ */
+.notification{
+  position:fixed;top:20px;right:20px;left:auto;transform:none;
+  padding:12px 18px;font-size:12px;font-weight:700;
+  z-index:9999;pointer-events:none;opacity:0;transition:opacity .15s;
+  letter-spacing:2px;border:2px solid;
+  font-family:'Consolas','Courier New',monospace;
+  background:#000;
+}
+.notification.show{opacity:1}
+.notification.success{border-color:#33cc66;color:#33cc66;box-shadow:4px 4px 0 #33cc66}
+.notification.error{border-color:#ff3a3a;color:#ff3a3a;box-shadow:4px 4px 0 #ff3a3a}
+.notification.warning{border-color:#ff9500;color:#ff9500;box-shadow:4px 4px 0 #ff9500}
+
+/* ============ 驱动器列表 ============ */
+.drive-list{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0}
+.drive-item{padding:8px 14px;border:2px solid #ff9500;background:#000;color:#ff9500;cursor:pointer;font-size:12px;font-family:'Consolas','Courier New',monospace;font-weight:700;letter-spacing:2px;transition:all .1s;box-shadow:3px 3px 0 #ff9500}
+.drive-item:hover{background:#ff9500;color:#000}
+.drive-item.active{background:#ff9500;color:#000}
+
+input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointer}
+#select-all,#admin-select-all{width:20px;height:20px}
+
+:::-webkit-scrollbar{width:10px;height:10px}
+:::-webkit-scrollbar-track{background:#000;border-left:1px solid #ff9500}
+:::-webkit-scrollbar-thumb{background:#ff9500}
+:::-webkit-scrollbar-thumb:hover{background:#ffaa20}
+:::selection{background:#ff9500;color:#000}
+:::-moz-selection{background:#ff9500;color:#000}
+
+@media screen and (max-width:768px),screen and (max-height:480px){
+  body{padding:10px;font-size:12px}
+  .header-area{padding:10px 12px;box-shadow:4px 4px 0 #ff9500}
+  .header-area>*{float:none;margin-right:0;margin-bottom:8px;width:100%;text-align:center}
+  .header-area>*:last-child{margin-bottom:0}
+  .header-left{float:none;text-align:center}
+  .header-left>*{float:none;display:inline-block;vertical-align:middle;margin-right:6px}
+  .header-left h1{font-size:16px}
+  .header-center{float:none;width:100%;max-width:100%;margin-left:0;margin-right:0}
+  .search-box{width:100%}.search-box input{width:80%}
+  .header-right{float:none;text-align:center}
+  .header-right>*,.theme-dropdown{float:none;display:inline-block;margin-right:6px;margin-bottom:6px;font-size:11px;padding:5px 10px}
+  .breadcrumb-area{padding:8px 10px;font-size:11px;box-shadow:3px 3px 0 #ff9500}.breadcrumb-area>*{float:none;display:inline}
+  .btn-back{font-size:11px;padding:4px 8px;box-shadow:2px 2px 0 #ff9500}
+  .toolbar-area{padding:8px 10px;box-shadow:3px 3px 0 #ff9500}.toolbar-info{font-size:11px;width:100%;margin-right:0;margin-bottom:6px}
+  .file-table{box-shadow:4px 4px 0 #ff9500}
+  .file-table .table{min-width:500px}
+  .file-table .table thead th,.file-table .table tbody td{font-size:11px;padding:6px 5px}
+  .action-btn{font-size:11px;padding:3px 6px;box-shadow:1px 1px 0 #ff9500}
+  .modal-custom-overlay{padding:10px}.modal-custom{padding:18px;margin:5% auto;box-shadow:5px 5px 0 #ff9500}.modal-custom h3{font-size:14px}
+  .notification{top:10px;right:10px;left:10px;max-width:100%;font-size:11px}
+}
+@media screen and (max-width:480px),screen and (max-height:320px){
+  body{padding:6px;font-size:11px}
+  .header-left h1{font-size:14px}.header-area{padding:8px;box-shadow:3px 3px 0 #ff9500}
+  .search-box{padding:5px 8px;box-shadow:2px 2px 0 #ff9500}.search-box input{font-size:11px;width:75%}
+  .breadcrumb-area{font-size:10px;padding:6px 8px}
+  .file-table .table{min-width:400px}
+  .file-table .table thead th,.file-table .table tbody td{font-size:10px;padding:5px 4px}
+  .action-btn{font-size:10px;padding:2px 4px}
+  .file-name-cell .file-icon{font-size:14px}
+  .modal-custom{padding:14px;margin:3% auto;box-shadow:4px 4px 0 #ff9500}.modal-custom h3{font-size:13px}
+  .upload-icon{font-size:28px}
+  .btn-back{font-size:10px;padding:3px 6px}
+}

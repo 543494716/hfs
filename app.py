@@ -1,0 +1,1289 @@
+import os
+import sys
+import json
+import hashlib
+import shutil
+import zipfile
+import io
+import time
+import socket
+import struct
+import tempfile
+import ctypes
+import threading
+import uuid
+from ctypes import wintypes
+
+def is_port_in_use(port):
+    """检查端口是否被占用"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(('0.0.0.0', port))
+            return False
+        except OSError:
+            return True
+from datetime import datetime
+from functools import wraps
+from flask import Flask, request, Response, jsonify, send_file, send_from_directory, render_template_string
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__)
+# 让 jsonify 返回中文而不是 \uXXXX 转义，避免浏览器直接展示错误时乱码
+app.config['JSON_AS_ASCII'] = False
+
+# 应用版本号（唯一数据源）：Web 端 /api/version 与 exe GUI 均从这里读取
+APP_VERSION = '1.0.0'
+
+shared_dir = '.'
+PASSWORD_FILE = 'hfs_password.hash'
+ADMIN_PASSWORD_FILE = 'hfs_admin_password.hash'
+CONFIG_FILE = 'hfs_config.json'
+UPLOAD_TEMP_DIR = 'hfs_uploads'
+
+
+def get_resource_path(filename):
+    if hasattr(sys, '_MEIPASS'):
+        return os.path.join(sys._MEIPASS, filename)
+    return filename
+
+
+def set_shared_dir(dir_path):
+    global shared_dir
+    shared_dir = dir_path
+
+
+def load_config():
+    config_path = get_resource_path(CONFIG_FILE)
+    if os.path.exists(config_path):
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+        if 'shared_dir' not in config or not config['shared_dir']:
+            config['shared_dir'] = os.path.expanduser("~")
+        if 'port' not in config:
+            config['port'] = 8080
+        return config
+    return {'port': 8080, 'shared_dir': os.path.expanduser("~")}
+
+
+def save_config(config):
+    config_path = get_resource_path(CONFIG_FILE)
+    with open(config_path, 'w') as f:
+        json.dump(config, f)
+
+
+def verify_password(password):
+    if not os.path.exists(PASSWORD_FILE):
+        return True
+    if not password:
+        return False
+    with open(PASSWORD_FILE, 'r') as f:
+        stored_hash = f.read().strip()
+    return hashlib.sha256(password.encode()).hexdigest() == stored_hash
+
+
+def verify_admin_password(password):
+    if not os.path.exists(ADMIN_PASSWORD_FILE):
+        return False
+    if not password:
+        return False
+    with open(ADMIN_PASSWORD_FILE, 'r') as f:
+        stored_hash = f.read().strip()
+    return hashlib.sha256(password.encode()).hexdigest() == stored_hash
+
+
+def check_password_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        data = request.get_json(force=True) if request.method == 'POST' else request.args
+        password = data.get('password', '')
+        if not verify_password(password):
+            return jsonify({'success': False, 'error': '密码错误'}), 403
+        return f(*args, **kwargs)
+    return decorated
+
+
+def get_file_info(path):
+    try:
+        stat = os.stat(path)
+        is_dir = os.path.isdir(path)
+        return {
+            'name': os.path.basename(path),
+            'path': path,
+            'is_dir': is_dir,
+            'size': stat.st_size if not is_dir else 0,
+            'mtime': datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
+        }
+    except (OSError, IOError):
+        return None
+
+
+HIDDEN_FILES = {
+    'hfs_password.hash', 'hfs_admin_password.hash', 'hfs_config.json',
+    'hfs_config.json.bak', 'Thumbs.db', '.DS_Store', 'desktop.ini',
+    'ehthumbs.db', 'ehthumbs_vista.db'
+}
+
+HIDDEN_PREFIXES = {'.', '~', '$', '@'}
+
+HIDDEN_SUFFIXES = {'.tmp', '.temp', '.bak', '.swp', '.swo', '.old', '.orig', '.pyc'}
+
+# 只过滤真正的缓存/临时目录，不过滤常见项目目录
+CACHE_DIRS = {
+    '__pycache__', '.cache', '.pytest_cache', '.mypy_cache', '.tox',
+    '.next', '.nuxt', '.vuepress', '.docusaurus',
+    '.gradle', '.idea', '.vscode', '.vs', '.svn', '.hg', '.git',
+    '.eggs', 'hfs_uploads'
+}
+
+
+def resolve_admin_path(path):
+    """管理员模式路径解析：绝对路径直接使用，相对路径拼接 shared_dir"""
+    if os.path.isabs(path):
+        return os.path.abspath(path)
+    return os.path.abspath(os.path.join(shared_dir, path))
+
+
+def is_hidden_entry(entry):
+    if entry in HIDDEN_FILES:
+        return True
+    if any(entry.startswith(p) for p in HIDDEN_PREFIXES):
+        return True
+    if any(entry.endswith(s) for s in HIDDEN_SUFFIXES):
+        return True
+    name_lower = entry.lower()
+    if name_lower in CACHE_DIRS:
+        return True
+    if 'temp_uploads' in name_lower or 'hfs_uploads' in name_lower:
+        return True
+    return False
+
+
+def list_files(base_path, relative_path='.', sort_by='name', sort_order='asc', search=''):
+    target_path = os.path.join(base_path, relative_path) if relative_path != '.' else base_path
+    target_path = os.path.abspath(target_path)
+
+    if not os.path.isdir(target_path):
+        return []
+
+    items = []
+    try:
+        for entry in os.listdir(target_path):
+            if is_hidden_entry(entry):
+                continue
+            full_path = os.path.join(target_path, entry)
+            rel_path = os.path.join(relative_path, entry) if relative_path != '.' else entry
+            info = get_file_info(full_path)
+            if info:
+                info['path'] = rel_path
+                if search and search.lower() not in entry.lower():
+                    continue
+                items.append(info)
+    except (OSError, IOError):
+        pass
+
+    reverse = sort_order == 'desc'
+    if sort_by == 'name':
+        items.sort(key=lambda x: x['name'].lower(), reverse=reverse)
+    elif sort_by == 'size':
+        items.sort(key=lambda x: x['size'], reverse=reverse)
+    elif sort_by == 'time':
+        items.sort(key=lambda x: x['mtime'], reverse=reverse)
+
+    return items
+
+
+def get_drives():
+    drives = []
+    if sys.platform == 'win32':
+        try:
+            import string
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            bitmask = kernel32.GetLogicalDrives()
+            for i in range(26):
+                if bitmask & (1 << i):
+                    drive = string.ascii_uppercase[i] + ':\\'
+                    if os.path.exists(drive):
+                        drives.append(drive)
+        except:
+            drives = ['C:\\']
+    else:
+        drives = ['/']
+    return drives
+
+
+# Windows Shell 回收站常量
+_FO_DELETE = 3
+_FOF_ALLOWUNDO = 0x40
+_FOF_NOCONFIRMATION = 0x10
+_FOF_NOERRORUI = 0x400
+_FOF_SILENT = 0x4
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", ctypes.c_ushort),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", wintypes.LPVOID),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+def delete_to_recycle(path):
+    """把文件/文件夹移动到 Windows 回收站（支持多路径，双 \\0 结尾）。
+    使用 Shell API SHFileOperationW，避免彻底删除。"""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        return True  # 不存在视为成功
+    # SHFileOperationW 要求路径用双 null 结尾，多路径用单个 \0 分隔
+    pFrom = ctypes.create_unicode_buffer(path + '\0\0')
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = 0
+    op.wFunc = _FO_DELETE
+    op.pFrom = ctypes.cast(pFrom, wintypes.LPCWSTR)
+    op.pTo = None
+    op.fFlags = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_NOERRORUI | _FOF_SILENT
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if result != 0:
+        raise OSError(f"移动到回收站失败，错误码: {result}")
+    return True
+
+
+def make_zip(files, base_path):
+    """全量打包到内存 BytesIO（小文件用）"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+        _walk_and_add(zf, files, base_path)
+    buffer.seek(0)
+    return buffer
+
+
+def _walk_and_add(zf, files, base_path):
+    """将 files 列表中的所有文件/目录写入 ZipFile 对象"""
+    for file_path in files:
+        if os.path.isabs(file_path):
+            full_path = file_path
+            arc_base = os.path.dirname(full_path)
+        else:
+            full_path = os.path.join(base_path, file_path)
+            arc_base = base_path
+        if os.path.isdir(full_path):
+            for root, dirs, filenames in os.walk(full_path):
+                for filename in filenames:
+                    file_full = os.path.join(root, filename)
+                    arcname = os.path.relpath(file_full, arc_base)
+                    zf.write(file_full, arcname)
+        elif os.path.isfile(full_path):
+            arcname = os.path.relpath(full_path, arc_base)
+            zf.write(full_path, arcname)
+
+
+# 打包任务进度存储：task_id -> {'progress': 0-100, 'status': 'packing'|'done'|'error', 'phase': 'scanning'|'packing'|'done'|'error', 'error': str, 'zip_path': str}
+_PACK_TASKS = {}
+_PACK_TASK_LOCK = threading.Lock()
+
+
+def _pack_progress_update(task_id, progress, status='packing', error=None, zip_path=None, phase='packing'):
+    with _PACK_TASK_LOCK:
+        task = _PACK_TASKS.get(task_id)
+        if task is None:
+            task = {'progress': 0, 'status': 'packing', 'phase': 'packing', 'error': None, 'zip_path': None, 'created': time.time()}
+            _PACK_TASKS[task_id] = task
+        task['progress'] = progress
+        task['status'] = status
+        task['phase'] = phase
+        if error is not None:
+            task['error'] = error
+        if zip_path is not None:
+            task['zip_path'] = zip_path
+
+
+# 打包任务最大保留时长（秒）：超时未下载的任务连同临时 zip 一起清理，防止磁盘泄漏
+_PACK_TASK_MAX_AGE = 30 * 60
+
+
+def _cleanup_expired_pack_tasks():
+    """清理过期打包任务及其临时 zip 文件；同时删除临时目录中无任务对应的孤儿 zip。
+    在每次新建打包任务时调用，避免 prepare 后不下载导致临时文件永久残留。"""
+    now = time.time()
+    expired_paths = []
+    with _PACK_TASK_LOCK:
+        for tid in list(_PACK_TASKS.keys()):
+            task = _PACK_TASKS[tid]
+            # 终态任务（打包完成/已下载/已取消）超过保留时长、或任何任务超过 2 倍保留时长，都清理
+            age = now - task.get('created', now)
+            if (task['status'] in ('done', 'downloaded', 'aborted') and age > _PACK_TASK_MAX_AGE) or age > _PACK_TASK_MAX_AGE * 2:
+                if task.get('zip_path'):
+                    expired_paths.append(task['zip_path'])
+                _PACK_TASKS.pop(tid, None)
+    # 清理临时目录中的孤儿 zip（无任务对应的 hfs_stream_/hfs_zip_ 残留）
+    try:
+        import glob as _glob
+        active = set()
+        with _PACK_TASK_LOCK:
+            for t in _PACK_TASKS.values():
+                if t.get('zip_path'):
+                    active.add(os.path.abspath(t['zip_path']))
+        for pattern in ('hfs_stream_*.zip', 'hfs_zip_*.zip'):
+            for p in _glob.glob(os.path.join(tempfile.gettempdir(), pattern)):
+                ap = os.path.abspath(p)
+                if ap not in active:
+                    try:
+                        # 只清理 10 分钟前的文件，避免误删正在写的 zip
+                        if now - os.path.getmtime(p) > 600:
+                            os.unlink(p)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+    for p in expired_paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def _iter_files(files, base_path):
+    """迭代出所有待打包文件的 (完整路径, 归档名) 列表"""
+    result = []
+    for file_path in files:
+        if os.path.isabs(file_path):
+            full_path = file_path
+            arc_base = os.path.dirname(full_path)
+        else:
+            full_path = os.path.join(base_path, file_path)
+            arc_base = base_path
+        if os.path.isdir(full_path):
+            for root, _dirs, filenames in os.walk(full_path):
+                for filename in filenames:
+                    file_full = os.path.join(root, filename)
+                    arcname = os.path.relpath(file_full, arc_base)
+                    result.append((file_full, arcname))
+        elif os.path.isfile(full_path):
+            arcname = os.path.relpath(full_path, arc_base)
+            result.append((full_path, arcname))
+    return result
+
+
+def prepare_zip_task(files, base_path, task_id):
+    """后台线程执行：完整打包 zip 到临时文件，并实时更新进度到 _PACK_TASKS[task_id]。
+    分两个阶段回报进度：
+      - 扫描阶段：先遍历统计文件清单（大文件夹这一步也耗时，进度 1%~10%）
+      - 压缩阶段：按已处理字节 / 总字节，进度 10%~100%"""
+    def upd(pct, phase='packing', status='packing', error=None, zip_path=None):
+        _pack_progress_update(task_id, pct, status=status, phase=phase, error=error, zip_path=zip_path)
+
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix='.zip', prefix='hfs_stream_')
+    try:
+        # 阶段1：扫描统计（对大文件夹可能耗时数秒）
+        upd(1, phase='scanning')
+        entries = _iter_files(files, base_path)
+        total_bytes = 0
+        for file_full, _arc in entries:
+            try:
+                total_bytes += os.path.getsize(file_full)
+            except OSError:
+                pass
+
+        # 阶段2：压缩打包
+        with os.fdopen(tmp_fd, 'wb') as tmpf:
+            with zipfile.ZipFile(tmpf, 'w', zipfile.ZIP_DEFLATED) as zf:
+                done = 0
+                upd(10, phase='packing')
+                for file_full, arcname in entries:
+                    try:
+                        zf.write(file_full, arcname)
+                        done += os.path.getsize(file_full)
+                    except OSError:
+                        pass
+                    if total_bytes and total_bytes > 0:
+                        pct = 10 + int(min(90, done * 90 // total_bytes))
+                    else:
+                        pct = 50  # 无字节数时给个中间进度
+                    upd(pct, phase='packing')
+        upd(100, status='done', phase='done', zip_path=tmp_path)
+    except BaseException as e:  # noqa
+        upd(0, status='error', phase='error', error=str(e))
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def stream_zip(files, base_path):
+    """流式打包：先把 zip 完整写入磁盘临时文件（zip 格式要求 header 完整），
+    再按块流式读取发送。浏览器收到响应即弹出下载弹窗。"""
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix='.zip', prefix='hfs_stream_')
+    try:
+        # 1) 完整打包到临时文件
+        with os.fdopen(tmp_fd, 'wb') as tmpf:
+            with zipfile.ZipFile(tmpf, 'w', zipfile.ZIP_DEFLATED) as zf:
+                _walk_and_add(zf, files, base_path)
+        # 2) 流式读取发送（不占内存）
+        with open(tmp_path, 'rb') as f:
+            while True:
+                chunk = f.read(1024 * 1024)  # 1MB chunks
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+@app.route('/')
+def index():
+    # 优先使用 MEIPASS 路径（exe 打包），其次用相对路径
+    template_dir = get_resource_path('templates')
+    if not os.path.isdir(template_dir):
+        template_dir = 'templates'
+    return send_from_directory(template_dir, 'index.html', mimetype='text/html')
+
+
+@app.route('/api/version')
+def api_version():
+    # 版本号对外接口，供 Web 端页头展示
+    return jsonify({'version': APP_VERSION, 'name': 'HFS 文件管理器'})
+
+
+@app.route('/templates/<path:filename>')
+def templates_static(filename):
+    # 主题静态资源（背景图 / 主题 CSS）：必须与 index() 一样兼容 exe 打包后的 MEIPASS 目录
+    template_dir = get_resource_path('templates')
+    if not os.path.isdir(template_dir):
+        template_dir = 'templates'
+    return send_from_directory(template_dir, filename)
+
+
+@app.route('/api/list', methods=['GET'])
+def api_list():
+    path = request.args.get('path', '.')
+    sort_by = request.args.get('sort', 'name')
+    sort_order = request.args.get('order', 'asc')
+    search = request.args.get('search', '')
+
+    items = list_files(shared_dir, path, sort_by, sort_order, search)
+
+    has_password = os.path.exists(PASSWORD_FILE)
+
+    return jsonify({
+        'items': items,
+        'current_path': path,
+        'has_password': has_password,
+    })
+
+
+@app.route('/api/admin/has_password', methods=['GET'])
+def api_admin_has_password():
+    return jsonify({'has_password': os.path.exists(ADMIN_PASSWORD_FILE)})
+
+
+@app.route('/api/admin/check_password', methods=['POST'])
+def api_admin_check_password():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    valid = verify_admin_password(password)
+    return jsonify({'valid': valid})
+
+
+@app.route('/api/admin/set_password', methods=['POST'])
+def api_admin_set_password():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    new_password = data.get('new_password', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    if not new_password:
+        return jsonify({'success': False, 'error': '新密码不能为空'})
+
+    with open(ADMIN_PASSWORD_FILE, 'w') as f:
+        f.write(hashlib.sha256(new_password.encode()).hexdigest())
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/list', methods=['GET'])
+def api_admin_list():
+    path = request.args.get('path', '.')
+    password = request.args.get('password', '')
+    sort_by = request.args.get('sort', 'name')
+    sort_order = request.args.get('order', 'asc')
+    search = request.args.get('search', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    items = list_files(shared_dir, path, sort_by, sort_order, search)
+
+    return jsonify({
+        'items': items,
+        'current_path': path,
+    })
+
+
+@app.route('/api/admin/list_drives', methods=['GET'])
+def api_admin_list_drives():
+    drives = get_drives()
+    result = [{'path': d, 'name': d} for d in drives]
+    return jsonify({'drives': result})
+
+
+@app.route('/api/check_files_exist', methods=['POST'])
+def api_check_files_exist():
+    """检查文件是否已存在"""
+    data = request.get_json(force=True)
+    path = data.get('path', '.')
+    files = data.get('files', [])  # 文件名列表
+
+    target_dir = os.path.join(shared_dir, path)
+    target_dir = os.path.abspath(target_dir)
+
+    if not target_dir.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'error': '访问被拒绝'}), 403
+
+    existing = []
+    for f in files:
+        full_path = os.path.join(target_dir, f)
+        if os.path.exists(full_path):
+            existing.append(f)
+
+    return jsonify({'existing': existing})
+
+
+@app.route('/api/admin/check_files_exist', methods=['POST'])
+def api_admin_check_files_exist():
+    """管理员模式检查文件是否已存在"""
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    path = data.get('path', '')
+    files = data.get('files', [])
+
+    target_dir = resolve_admin_path(path)
+
+    existing = []
+    for f in files:
+        full_path = os.path.join(target_dir, f)
+        if os.path.exists(full_path):
+            existing.append(f)
+
+    return jsonify({'existing': existing})
+
+
+@app.route('/api/download/single', methods=['GET'])
+@app.route('/api/download/single/<path:file_path>', methods=['GET'])
+def api_download_single(file_path=None):
+    # 优先使用 query 参数，避免路径中的 %2F（编码斜杠）被浏览器规范化导致路径不匹配
+    if file_path is None:
+        file_path = request.args.get('path', '')
+    if not file_path:
+        return jsonify({'error': '缺少路径参数'}), 400
+    full_path = os.path.join(shared_dir, file_path)
+    full_path = os.path.abspath(full_path)
+
+    if not full_path.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'error': '访问被拒绝'}), 403
+
+    if not os.path.exists(full_path):
+        return jsonify({'error': '文件不存在'}), 404
+
+    if os.path.isdir(full_path):
+        return jsonify({'error': '不能直接下载目录'}), 400
+
+    # 显式设置 mimetype，避免 Flask 对 .apk 猜测为浏览器可内联的类型而无法正常下载
+    ext = os.path.splitext(full_path)[1].lower()
+    mimetype = 'application/vnd.android.package-archive' if ext == '.apk' else None
+    return send_file(
+        full_path,
+        as_attachment=True,
+        download_name=os.path.basename(full_path),
+        mimetype=mimetype,
+    )
+
+
+def _sum_files_size(files, base_path):
+    """统计所有待打包文件的总大小（原始未压缩字节数），用于前端进度条估算"""
+    total = 0
+    for file_path in files:
+        if os.path.isabs(file_path):
+            full_path = file_path
+        else:
+            full_path = os.path.join(base_path, file_path)
+        if os.path.isdir(full_path):
+            for root, _dirs, filenames in os.walk(full_path):
+                for filename in filenames:
+                    try:
+                        total += os.path.getsize(os.path.join(root, filename))
+                    except OSError:
+                        pass
+        elif os.path.isfile(full_path):
+            try:
+                total += os.path.getsize(full_path)
+            except OSError:
+                pass
+    return total
+
+
+def _do_download_batch(files):
+    """批量下载公共逻辑：校验路径并流式返回 zip 下载"""
+    if not files:
+        return jsonify({'error': '没有选择文件'}), 400
+
+    for file_path in files:
+        full_path = os.path.join(shared_dir, file_path)
+        full_path = os.path.abspath(full_path)
+        if not full_path.startswith(os.path.abspath(shared_dir)):
+            return jsonify({'error': '访问被拒绝'}), 403
+        if not os.path.exists(full_path):
+            return jsonify({'error': '文件不存在: ' + file_path}), 404
+
+    # 统计总大小，放在响应头里供前端进度条估算
+    total_size = _sum_files_size(files, shared_dir)
+    # 流式打包：边压缩边传输，浏览器一收到数据立刻弹出下载弹窗
+    return Response(
+        stream_zip(files, shared_dir),
+        mimetype='application/zip',
+        headers={
+            'Content-Disposition': 'attachment; filename="download.zip"',
+            'X-Total-Size': str(total_size),
+        },
+    )
+
+
+def _validate_batch_files(files):
+    """校验批量下载文件路径，返回 (files, error)"""
+    if not files:
+        return None, '没有选择文件'
+    for file_path in files:
+        full_path = os.path.join(shared_dir, file_path)
+        full_path = os.path.abspath(full_path)
+        if not full_path.startswith(os.path.abspath(shared_dir)):
+            return None, '访问被拒绝'
+        if not os.path.exists(full_path):
+            return None, '文件不存在: ' + file_path
+    return files, None
+
+
+@app.route('/api/download/batch/prepare', methods=['POST'])
+def api_download_batch_prepare():
+    """开始后台打包，返回 task_id 供前端轮询进度"""
+    data = request.get_json(force=True) if request.is_json else request.form
+    files = data.get('files', [])
+    files, err = _validate_batch_files(files)
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+
+    # 先清理过期任务和孤儿临时 zip，防止磁盘泄漏累积
+    _cleanup_expired_pack_tasks()
+
+    task_id = uuid.uuid4().hex
+    _pack_progress_update(task_id, 0)
+    t = threading.Thread(target=prepare_zip_task, args=(files, shared_dir, task_id), daemon=True)
+    t.start()
+    return jsonify({'success': True, 'task_id': task_id})
+
+
+@app.route('/api/download/batch/progress', methods=['GET'])
+def api_download_batch_progress():
+    task_id = request.args.get('task_id', '')
+    with _PACK_TASK_LOCK:
+        task = _PACK_TASKS.get(task_id)
+    if task is None:
+        return jsonify({'success': False, 'error': '任务不存在'}), 404
+    return jsonify({
+        'success': True,
+        'progress': task['progress'],
+        'status': task['status'],
+        'phase': task.get('phase', 'packing'),
+        'error': task.get('error'),
+    })
+
+
+@app.route('/api/download/batch/download', methods=['GET'])
+def api_download_batch_download():
+    """下载已打包好的 zip 文件（原生流式）。
+    状态流转：done -> downloading -> downloaded(传完) / aborted(客户端取消或断开)。
+    终态任务记录保留一段时间供前端轮询取消检测结果，由过期清理机制兜底删除。"""
+    task_id = request.args.get('task_id', '')
+    with _PACK_TASK_LOCK:
+        task = _PACK_TASKS.get(task_id)
+    if task is None:
+        return jsonify({'error': '任务不存在'}), 404
+    if task.get('status') != 'done' or not task.get('zip_path') or not os.path.exists(task['zip_path']):
+        return jsonify({'error': '打包未完成'}), 409
+
+    zip_path = task['zip_path']
+    # 显式给出 Content-Length：浏览器据此显示下载进度条。
+    # 不设置时 Werkzeug 会用 Transfer-Encoding: chunked 流式发送，浏览器拿不到总大小，
+    # 下载进度条就一直是"未知大小"（用户反馈的"进度条不走"）。
+    try:
+        zip_size = os.path.getsize(zip_path)
+    except OSError:
+        return jsonify({'error': '打包文件已失效'}), 410
+
+    def generate():
+        # 传输开始：标记 downloading（浏览器已开始接收数据）
+        _pack_progress_update(task_id, 100, status='downloading', phase='downloading')
+        try:
+            with open(zip_path, 'rb') as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            _pack_progress_update(task_id, 100, status='downloaded', phase='downloaded')
+        except GeneratorExit:
+            # 客户端断开（浏览器下载框点了取消 / 连接中断）
+            _pack_progress_update(task_id, 100, status='aborted', phase='aborted')
+            raise
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            _pack_progress_update(task_id, 100, status='aborted', phase='aborted')
+        finally:
+            # 无论传完还是中途取消，都删除临时 zip；任务记录保留终态供前端查询
+            try:
+                os.unlink(zip_path)
+            except OSError:
+                pass
+
+    resp = Response(
+        generate(),
+        mimetype='application/zip',
+        headers={
+            'Content-Disposition': 'attachment; filename="download.zip"',
+        },
+    )
+    resp.headers['Content-Length'] = str(zip_size)
+    # 明确告知不缓冲、可断点感知：让浏览器按 Content-Length 绘制进度
+    resp.headers['Accept-Ranges'] = 'none'
+    return resp
+
+
+@app.route('/api/admin/download/batch/prepare', methods=['POST'])
+def api_admin_download_batch_prepare():
+    """管理员模式批量打包准备：校验管理员密码与路径，启动后台打包并返回 task_id。
+    progress / download 接口与普通模式共用（task_id 为随机 uuid，不可枚举）。"""
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+    if not files:
+        return jsonify({'success': False, 'error': '没有选择文件'}), 400
+    for file_path in files:
+        full_path = resolve_admin_path(file_path)
+        if not os.path.exists(full_path):
+            return jsonify({'success': False, 'error': '文件不存在: ' + file_path}), 404
+
+    # 先清理过期任务和孤儿临时 zip，防止磁盘泄漏累积
+    _cleanup_expired_pack_tasks()
+
+    task_id = uuid.uuid4().hex
+    _pack_progress_update(task_id, 0)
+    # 管理员传的是绝对路径，_iter_files 对绝对路径自动以各自父目录为归档基准
+    t = threading.Thread(target=prepare_zip_task, args=(files, shared_dir, task_id), daemon=True)
+    t.start()
+    return jsonify({'success': True, 'task_id': task_id})
+
+
+@app.route('/api/download/batch', methods=['POST'])
+def api_download_batch():
+    data = request.get_json(force=True)
+    files = data.get('files', [])
+    return _do_download_batch(files)
+
+
+@app.route('/api/download/batch', methods=['GET'])
+def api_download_batch_get():
+    # 支持 query 参数 files=a&files=b... 便于前端用原生 <a> 直链触发流式下载（手机端大文件友好）
+    files = request.args.getlist('files')
+    return _do_download_batch(files)
+
+
+@app.route('/api/admin/download/single', methods=['GET'])
+def api_admin_download_single():
+    password = request.args.get('password', '')
+    path = request.args.get('path', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'error': '管理员密码错误'}), 403
+
+    full_path = resolve_admin_path(path)
+
+    if not os.path.exists(full_path):
+        return jsonify({'error': '文件不存在'}), 404
+
+    if os.path.isdir(full_path):
+        return jsonify({'error': '不能直接下载目录'}), 400
+
+    # 显式设置 mimetype，避免 Flask 对 .apk 猜测为浏览器可内联的类型而无法正常下载
+    ext = os.path.splitext(full_path)[1].lower()
+    mimetype = 'application/vnd.android.package-archive' if ext == '.apk' else None
+    return send_file(
+        full_path,
+        as_attachment=True,
+        download_name=os.path.basename(full_path),
+        mimetype=mimetype,
+    )
+
+
+@app.route('/api/admin/download/batch', methods=['POST'])
+def api_admin_download_batch():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    if not files:
+        return jsonify({'error': '没有选择文件'}), 400
+
+    # 对于批量下载，每文件路径独立解析
+    for file_path in files:
+        full_path = resolve_admin_path(file_path)
+        if not os.path.exists(full_path):
+            return jsonify({'error': f'文件不存在: {file_path}'}), 404
+
+    zip_buffer = make_zip(files, shared_dir)
+    return send_file(
+        zip_buffer,
+        mimetype='application/zip',
+        as_attachment=True,
+        download_name='download.zip'
+    )
+
+
+@app.route('/api/upload', methods=['POST'])
+def api_upload():
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'error': '没有文件'}), 400
+
+    file = request.files['file']
+    path = request.form.get('path', '.')
+    relative_path = request.form.get('relative_path', '')
+
+    target_dir = os.path.join(shared_dir, path)
+    target_dir = os.path.abspath(target_dir)
+
+    if not target_dir.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    os.makedirs(target_dir, exist_ok=True)
+
+    if relative_path:
+        full_path = os.path.join(target_dir, relative_path)
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        file.save(full_path)
+    else:
+        filename = secure_filename(file.filename) or file.filename
+        file.save(os.path.join(target_dir, filename))
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/upload/chunk_info', methods=['POST'])
+def api_upload_chunk_info():
+    data = request.get_json(force=True)
+    file_hash = data.get('file_hash', '')
+    filename = data.get('filename', '')
+    chunk_count = data.get('chunk_count', 0)
+    path = data.get('path', '.')
+
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+    uploaded_chunks = []
+
+    if os.path.exists(upload_dir):
+        for f in os.listdir(upload_dir):
+            if f.startswith('chunk_'):
+                try:
+                    idx = int(f.replace('chunk_', ''))
+                    uploaded_chunks.append(idx)
+                except ValueError:
+                    pass
+
+    return jsonify({
+        'uploaded_chunks': uploaded_chunks,
+        'chunk_count': chunk_count,
+    })
+
+
+@app.route('/api/upload/chunk', methods=['POST'])
+def api_upload_chunk():
+    path = request.form.get('path', '.')
+    file_hash = request.form.get('file_hash', '')
+    chunk_index = int(request.form.get('chunk_index', 0))
+
+    if 'chunk' not in request.files:
+        return jsonify({'success': False, 'error': '没有分块数据'}), 400
+
+    chunk = request.files['chunk']
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+    os.makedirs(upload_dir, exist_ok=True)
+
+    chunk.save(os.path.join(upload_dir, f'chunk_{chunk_index}'))
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/upload/complete', methods=['POST'])
+def api_upload_complete():
+    data = request.get_json(force=True)
+    file_hash = data.get('file_hash', '')
+    filename = data.get('filename', '')
+    path = data.get('path', '.')
+
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+    target_dir = os.path.join(shared_dir, path)
+    target_dir = os.path.abspath(target_dir)
+
+    if not target_dir.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    os.makedirs(target_dir, exist_ok=True)
+
+    target_file = os.path.join(target_dir, filename)
+    with open(target_file, 'wb') as outfile:
+        chunk_files = sorted(
+            [f for f in os.listdir(upload_dir) if f.startswith('chunk_')],
+            key=lambda x: int(x.replace('chunk_', ''))
+        )
+        for chunk_file in chunk_files:
+            with open(os.path.join(upload_dir, chunk_file), 'rb') as infile:
+                outfile.write(infile.read())
+
+    shutil.rmtree(upload_dir, ignore_errors=True)
+
+    # 上一行的 shutil.rmtree(upload_dir) 已清理本次上传目录，不要再动其它并发上传的目录
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/upload', methods=['POST'])
+def api_admin_upload():
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'error': '没有文件'}), 400
+
+    password = request.form.get('password', '')
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    file = request.files['file']
+    path = request.form.get('path', '.')
+    relative_path = request.form.get('relative_path', '')
+
+    target_dir = resolve_admin_path(path)
+
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+
+        if relative_path:
+            full_path = os.path.join(target_dir, relative_path)
+            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            file.save(full_path)
+        else:
+            filename = secure_filename(file.filename) or file.filename
+            file.save(os.path.join(target_dir, filename))
+
+        return jsonify({'success': True})
+    except PermissionError:
+        return jsonify({'success': False, 'error': '上传失败: 权限不足'}), 403
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'上传失败: {str(e)}'}), 500
+
+
+@app.route('/api/admin/upload/chunk', methods=['POST'])
+def api_admin_upload_chunk():
+    password = request.form.get('password', '')
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    path = request.form.get('path', '.')
+    file_hash = request.form.get('file_hash', '')
+    chunk_index = int(request.form.get('chunk_index', 0))
+
+    if 'chunk' not in request.files:
+        return jsonify({'success': False, 'error': '没有分块数据'}), 400
+
+    chunk = request.files['chunk']
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+    os.makedirs(upload_dir, exist_ok=True)
+
+    chunk.save(os.path.join(upload_dir, f'chunk_{chunk_index}'))
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/upload/complete', methods=['POST'])
+def api_admin_upload_complete():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    file_hash = data.get('file_hash', '')
+    filename = data.get('filename', '')
+    path = data.get('path', '.')
+
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+    target_dir = resolve_admin_path(path)
+
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+
+        target_file = os.path.join(target_dir, filename)
+        with open(target_file, 'wb') as outfile:
+            chunk_files = sorted(
+                [f for f in os.listdir(upload_dir) if f.startswith('chunk_')],
+                key=lambda x: int(x.replace('chunk_', ''))
+            )
+            for chunk_file in chunk_files:
+                with open(os.path.join(upload_dir, chunk_file), 'rb') as infile:
+                    outfile.write(infile.read())
+
+        shutil.rmtree(upload_dir, ignore_errors=True)
+
+        # 上一行的 shutil.rmtree(upload_dir) 已清理本次上传目录，不要再动其它并发上传的目录
+
+        return jsonify({'success': True})
+    except PermissionError:
+        return jsonify({'success': False, 'error': '上传失败: 权限不足'}), 403
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'上传失败: {str(e)}'}), 500
+
+
+@app.route('/api/delete', methods=['POST'])
+def api_delete():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+
+    if not verify_password(password):
+        return jsonify({'success': False, 'error': '密码错误'}), 403
+
+    for file_path in files:
+        full_path = os.path.join(shared_dir, file_path)
+        full_path = os.path.abspath(full_path)
+        if not full_path.startswith(os.path.abspath(shared_dir)):
+            return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+        try:
+            delete_to_recycle(full_path)
+        except PermissionError:
+            return jsonify({'success': False, 'error': f'删除失败: 权限不足 ({file_path})'}), 403
+        except Exception as e:
+            return jsonify({'success': False, 'error': f'删除失败: {str(e)}'}), 500
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/delete', methods=['POST'])
+def api_admin_delete():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    for file_path in files:
+        full_path = resolve_admin_path(file_path)
+        try:
+            delete_to_recycle(full_path)
+        except PermissionError:
+            return jsonify({'success': False, 'error': f'删除失败: 权限不足 ({file_path})'}), 403
+        except Exception as e:
+            return jsonify({'success': False, 'error': f'删除失败: {str(e)}'}), 500
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/rename', methods=['POST'])
+def api_rename():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    path = data.get('path', '')
+    new_name = data.get('new_name', '')
+
+    if not verify_password(password):
+        return jsonify({'success': False, 'error': '密码错误'}), 403
+
+    old_path = os.path.join(shared_dir, path)
+    old_path = os.path.abspath(old_path)
+
+    if not old_path.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    new_path = os.path.join(os.path.dirname(old_path), new_name)
+
+    if os.path.exists(new_path):
+        return jsonify({'success': False, 'error': '目标已存在'})
+
+    os.rename(old_path, new_path)
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/rename', methods=['POST'])
+def api_admin_rename():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    path = data.get('path', '')
+    new_name = data.get('new_name', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    old_path = resolve_admin_path(path)
+
+    new_path = os.path.join(os.path.dirname(old_path), new_name)
+
+    if os.path.exists(new_path):
+        return jsonify({'success': False, 'error': '目标已存在'})
+
+    try:
+        os.rename(old_path, new_path)
+        return jsonify({'success': True})
+    except PermissionError:
+        return jsonify({'success': False, 'error': '重命名失败: 权限不足'}), 403
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'重命名失败: {str(e)}'}), 500
+
+
+@app.route('/api/mkdir', methods=['POST'])
+def api_mkdir():
+    data = request.get_json(force=True)
+    path = data.get('path', '.')
+    name = data.get('name', '')
+
+    new_dir = os.path.join(shared_dir, path, name)
+    new_dir = os.path.abspath(new_dir)
+
+    if not new_dir.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    if os.path.exists(new_dir):
+        return jsonify({'success': False, 'error': '目录已存在'})
+
+    os.makedirs(new_dir, exist_ok=True)
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/mkdir', methods=['POST'])
+def api_admin_mkdir():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    path = data.get('path', '.')
+    name = data.get('name', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    parent_dir = resolve_admin_path(path)
+    new_dir = os.path.abspath(os.path.join(parent_dir, name))
+
+    if not new_dir.startswith(parent_dir):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    if os.path.exists(new_dir):
+        return jsonify({'success': False, 'error': '目录已存在'})
+
+    try:
+        os.makedirs(new_dir, exist_ok=True)
+        return jsonify({'success': True})
+    except PermissionError:
+        return jsonify({'success': False, 'error': '创建失败: 权限不足'}), 403
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'创建失败: {str(e)}'}), 500
+
+
+@app.route('/api/move', methods=['POST'])
+def api_move():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+    target_path = data.get('target_path', '')
+
+    if not verify_password(password):
+        return jsonify({'success': False, 'error': '密码错误'}), 403
+
+    target_dir = os.path.join(shared_dir, target_path)
+    target_dir = os.path.abspath(target_dir)
+
+    if not target_dir.startswith(os.path.abspath(shared_dir)):
+        return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+
+    os.makedirs(target_dir, exist_ok=True)
+
+    for file_path in files:
+        old_path = os.path.join(shared_dir, file_path)
+        old_path = os.path.abspath(old_path)
+        if not old_path.startswith(os.path.abspath(shared_dir)):
+            continue
+        basename = os.path.basename(old_path)
+        new_path = os.path.join(target_dir, basename)
+        if os.path.exists(new_path):
+            new_path = os.path.join(target_dir, f'{os.path.splitext(basename)[0]}_{int(time.time())}{os.path.splitext(basename)[1]}')
+        shutil.move(old_path, new_path)
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/move', methods=['POST'])
+def api_admin_move():
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    files = data.get('files', [])
+    target_path = data.get('target_path', '')
+
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    target_dir = resolve_admin_path(target_path)
+
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+
+        for file_path in files:
+            old_path = resolve_admin_path(file_path)
+            if not os.path.exists(old_path):
+                continue
+            basename = os.path.basename(old_path)
+            new_path = os.path.join(target_dir, basename)
+            if os.path.exists(new_path):
+                new_path = os.path.join(target_dir, f'{os.path.splitext(basename)[0]}_{int(time.time())}{os.path.splitext(basename)[1]}')
+            shutil.move(old_path, new_path)
+
+        return jsonify({'success': True})
+    except PermissionError:
+        return jsonify({'success': False, 'error': '移动失败: 权限不足'}), 403
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'移动失败: {str(e)}'}), 500
+
+
+if __name__ == '__main__':
+    config = load_config()
+    port = config.get('port', 8080)
+    if is_port_in_use(port):
+        print(f'错误: 端口 {port} 已被占用')
+        new_port = port
+        while is_port_in_use(new_port):
+            new_port += 1
+        print(f'建议使用端口: {new_port}')
+        print(f'请修改 hfs_config.json 中的 "port" 字段为 {new_port}')
+        input('按 Enter 键退出...')
+        sys.exit(1)
+    set_shared_dir(config.get('shared_dir', '.'))
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
