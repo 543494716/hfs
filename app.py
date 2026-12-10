@@ -32,7 +32,7 @@ app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
 
 # 应用版本号（唯一数据源）：Web 端 /api/version 与 exe GUI 均从这里读取
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.1.0'
 
 shared_dir = '.'
 PASSWORD_FILE = 'hfs_password.hash'
@@ -41,9 +41,142 @@ CONFIG_FILE = 'hfs_config.json'
 UPLOAD_TEMP_DIR = 'hfs_uploads'
 
 
+def get_app_dir():
+    """程序所在目录：exe 模式为 exe 所在目录，源码模式为 app.py 所在目录。"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_bundle_dir():
+    """PyInstaller onefile 解包目录（_MEIPASS）；源码模式退回程序目录。"""
+    return getattr(sys, '_MEIPASS', None) or get_app_dir()
+
+
+# 静态资源（前端页面 / 主题 / 背景图）落盘目录。
+# onefile 打包时内嵌资源解压在 %TEMP%\_MEIxxxx，该目录会被磁盘清理/杀软删掉，
+# 导致运行中页面变成 404；因此启动时把资源同步到程序目录下的 hfs_resources，
+# 运行期只从磁盘稳定位置读取。
+RESOURCE_DIR_NAME = 'hfs_resources'
+
+# 需要同步到 RESOURCE_DIR_NAME 的资源（相对路径），目录会递归复制
+RESOURCE_ITEMS = ('templates', 'hfs_icon.ico')
+
+_resources_ready = False
+
+
+def get_local_resource_dir():
+    """兜底的资源目录：程序目录不可写（如装在 Program Files）时使用。"""
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'HFSManager', RESOURCE_DIR_NAME)
+
+
+def _remove_path(path):
+    """删除文件或目录（含只读文件）；不存在或删不掉时静默忽略。
+
+    只用于清理自己生成的历史资源副本，失败也不影响后续复制。
+    """
+    if not os.path.exists(path):
+        return
+
+    def _on_error(func, target, _exc_info):
+        # 只读属性会导致删除失败，去掉后重试一次
+        try:
+            os.chmod(target, 0o666)
+            func(target)
+        except OSError:
+            pass
+
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, onerror=_on_error)
+        else:
+            os.chmod(path, 0o666)
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _copy_items(src_dir, dst_root):
+    """把 RESOURCE_ITEMS 从 src_dir 复制到 dst_root，先清空旧目录再复制。
+
+    每次启动都重新解包一份，确保前端改动（index.html / 主题 CSS / 背景图）
+    不会被上次残留的旧副本覆盖掉。
+    """
+    for item in RESOURCE_ITEMS:
+        src = os.path.join(src_dir, item)
+        dst = os.path.join(dst_root, item)
+        if not os.path.exists(src):
+            continue
+        if os.path.isdir(src):
+            # 先删掉旧目录，避免新版本里已删除的文件仍然残留
+            _remove_path(dst)
+            for root, _dirs, filenames in os.walk(src):
+                rel = os.path.relpath(root, src)
+                target_dir = os.path.join(dst, rel) if rel != '.' else dst
+                os.makedirs(target_dir, exist_ok=True)
+                for name in filenames:
+                    shutil.copy2(os.path.join(root, name), os.path.join(target_dir, name))
+        else:
+            _remove_path(dst)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+
+
+def _copy_missing_resources():
+    """每次启动都把内嵌资源重新解包到稳定目录（先清空再复制）。
+
+    优先 exe 旁（便携），不可写时退回 %LOCALAPPDATA%\\HFSManager。
+    """
+    if not getattr(sys, 'frozen', False):
+        # 源码模式直接读 templates 目录，不落盘、不产生多余副本
+        return
+    src_dir = get_bundle_dir()
+    for dst_root in (os.path.join(get_app_dir(), RESOURCE_DIR_NAME), get_local_resource_dir()):
+        if os.path.abspath(src_dir) == os.path.abspath(dst_root):
+            return
+        try:
+            _copy_items(src_dir, dst_root)
+            return
+        except (OSError, IOError):
+            # 程序目录只读（Program Files / 只读介质）：换下一个位置
+            continue
+
+
+def prepare_resources():
+    """启动时显式同步一次静态资源，避免首次请求时才做文件复制。"""
+    global _resources_ready
+    if not _resources_ready:
+        _resources_ready = True
+        _copy_missing_resources()
+
+
 def get_resource_path(filename):
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, filename)
+    """资源路径：优先稳定落盘目录，其次 exe 程序目录，最后 _MEIPASS。
+
+    这样即使 %TEMP% 解包目录被清理，页面与主题资源仍然可用。
+    """
+    prepare_resources()
+
+    candidates = [
+        os.path.join(get_app_dir(), RESOURCE_DIR_NAME, filename),
+        os.path.join(get_local_resource_dir(), filename),
+        os.path.join(get_app_dir(), filename),
+        os.path.join(get_bundle_dir(), filename),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[-1]
+
+
+def get_data_path(filename):
+    """可写数据（配置 / 密码哈希）：exe 模式放程序目录，源码模式放当前目录。
+
+    绝不再写进 _MEIPASS 临时目录，避免配置改动随临时目录被清理而丢失。
+    """
+    if getattr(sys, 'frozen', False):
+        return os.path.join(get_app_dir(), filename)
     return filename
 
 
@@ -53,7 +186,12 @@ def set_shared_dir(dir_path):
 
 
 def load_config():
-    config_path = get_resource_path(CONFIG_FILE)
+    config_path = get_data_path(CONFIG_FILE)
+    if not os.path.exists(config_path):
+        # 首次运行：若打包内带了默认配置，读它但不再写回临时目录
+        bundled_path = get_resource_path(CONFIG_FILE)
+        if os.path.exists(bundled_path):
+            config_path = bundled_path
     if os.path.exists(config_path):
         with open(config_path, 'r') as f:
             config = json.load(f)
@@ -66,27 +204,29 @@ def load_config():
 
 
 def save_config(config):
-    config_path = get_resource_path(CONFIG_FILE)
+    config_path = get_data_path(CONFIG_FILE)
     with open(config_path, 'w') as f:
         json.dump(config, f)
 
 
 def verify_password(password):
-    if not os.path.exists(PASSWORD_FILE):
+    password_file = get_data_path(PASSWORD_FILE)
+    if not os.path.exists(password_file):
         return True
     if not password:
         return False
-    with open(PASSWORD_FILE, 'r') as f:
+    with open(password_file, 'r') as f:
         stored_hash = f.read().strip()
     return hashlib.sha256(password.encode()).hexdigest() == stored_hash
 
 
 def verify_admin_password(password):
-    if not os.path.exists(ADMIN_PASSWORD_FILE):
+    admin_file = get_data_path(ADMIN_PASSWORD_FILE)
+    if not os.path.exists(admin_file):
         return False
     if not password:
         return False
-    with open(ADMIN_PASSWORD_FILE, 'r') as f:
+    with open(admin_file, 'r') as f:
         stored_hash = f.read().strip()
     return hashlib.sha256(password.encode()).hexdigest() == stored_hash
 
@@ -132,7 +272,9 @@ CACHE_DIRS = {
     '__pycache__', '.cache', '.pytest_cache', '.mypy_cache', '.tox',
     '.next', '.nuxt', '.vuepress', '.docusaurus',
     '.gradle', '.idea', '.vscode', '.vs', '.svn', '.hg', '.git',
-    '.eggs', 'hfs_uploads'
+    '.eggs', 'hfs_uploads',
+    # 程序自身的静态资源目录，不能出现在网页文件列表里
+    RESOURCE_DIR_NAME.lower()
 }
 
 
@@ -442,10 +584,10 @@ def stream_zip(files, base_path):
 
 @app.route('/')
 def index():
-    # 优先使用 MEIPASS 路径（exe 打包），其次用相对路径
+    # 资源已落盘到程序目录下的 hfs_resources，不再依赖 %TEMP% 解包目录
     template_dir = get_resource_path('templates')
     if not os.path.isdir(template_dir):
-        template_dir = 'templates'
+        return _resource_missing_page('templates 目录')
     return send_from_directory(template_dir, 'index.html', mimetype='text/html')
 
 
@@ -457,11 +599,45 @@ def api_version():
 
 @app.route('/templates/<path:filename>')
 def templates_static(filename):
-    # 主题静态资源（背景图 / 主题 CSS）：必须与 index() 一样兼容 exe 打包后的 MEIPASS 目录
+    # 主题静态资源（背景图 / 主题 CSS）：与 index() 使用同一套落盘资源目录
     template_dir = get_resource_path('templates')
     if not os.path.isdir(template_dir):
-        template_dir = 'templates'
+        return _resource_missing_page('templates 目录')
     return send_from_directory(template_dir, filename)
+
+
+def _resource_missing_page(what):
+    """资源缺失时的中文提示页，替代 Werkzeug 的英文 404 原文。"""
+    html = (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<title>页面资源缺失</title></head>'
+        '<body style="font-family:Segoe UI,Microsoft YaHei,sans-serif;'
+        'padding:40px;line-height:1.8;color:#333;">'
+        '<h2 style="color:#dc3545;">页面资源缺失</h2>'
+        f'<p>程序找不到前端资源（{what}）。</p>'
+        '<p>可能是资源目录被清理或程序文件不完整。请关闭程序后重新启动；'
+        '若仍无法访问，请重新下载或重新打包程序。</p>'
+        '</body></html>'
+    )
+    return Response(html, status=500, mimetype='text/html')
+
+
+@app.errorhandler(404)
+def handle_404(_error):
+    """把默认英文 404 换成中文提示，避免用户看到整页英文报错。"""
+    if request.path.startswith('/api/'):
+        return jsonify({'error': '接口不存在'}), 404
+    html = (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<title>页面不存在</title></head>'
+        '<body style="font-family:Segoe UI,Microsoft YaHei,sans-serif;'
+        'padding:40px;line-height:1.8;color:#333;">'
+        '<h2 style="color:#dc3545;">页面不存在</h2>'
+        '<p>请求的地址不存在。请返回到首页重新进入。</p>'
+        '<p><a href="/" style="color:#0d6efd;">返回首页</a></p>'
+        '</body></html>'
+    )
+    return Response(html, status=404, mimetype='text/html')
 
 
 @app.route('/api/list', methods=['GET'])
@@ -473,7 +649,7 @@ def api_list():
 
     items = list_files(shared_dir, path, sort_by, sort_order, search)
 
-    has_password = os.path.exists(PASSWORD_FILE)
+    has_password = os.path.exists(get_data_path(PASSWORD_FILE))
 
     return jsonify({
         'items': items,
@@ -484,7 +660,7 @@ def api_list():
 
 @app.route('/api/admin/has_password', methods=['GET'])
 def api_admin_has_password():
-    return jsonify({'has_password': os.path.exists(ADMIN_PASSWORD_FILE)})
+    return jsonify({'has_password': os.path.exists(get_data_path(ADMIN_PASSWORD_FILE))})
 
 
 @app.route('/api/admin/check_password', methods=['POST'])
@@ -507,7 +683,7 @@ def api_admin_set_password():
     if not new_password:
         return jsonify({'success': False, 'error': '新密码不能为空'})
 
-    with open(ADMIN_PASSWORD_FILE, 'w') as f:
+    with open(get_data_path(ADMIN_PASSWORD_FILE), 'w') as f:
         f.write(hashlib.sha256(new_password.encode()).hexdigest())
 
     return jsonify({'success': True})
@@ -713,20 +889,80 @@ def api_download_batch_progress():
     })
 
 
+def _parse_range_header(range_header, size):
+    """解析客户端 Range 请求头（只支持单段）。
+
+    返回值：
+      False —— 不是 Range 请求，应返回完整文件
+      None  —— Range 无法满足，应返回 416
+      (start, end) —— 闭区间，应返回 206 分段内容
+    """
+    if not range_header:
+        return False
+    value = range_header.strip()
+    if not value.lower().startswith('bytes='):
+        return False
+    spec = value[6:].split(',')[0].strip()
+    if '-' not in spec:
+        return None
+    start_s, _, end_s = spec.partition('-')
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if start_s == '':
+            # 后缀范围：取最后 N 字节
+            length = int(end_s)
+            if length <= 0:
+                return None
+            start = max(0, size - length)
+            end = size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else size - 1
+    except ValueError:
+        return None
+    if size <= 0 or start < 0 or start >= size or start > end:
+        return None
+    return start, min(end, size - 1)
+
+
+def _mark_aborted_if_not_downloaded(task_id):
+    """把任务标记为中断。
+
+    手机下载管理器常并发发起多个请求（预取 + 实际下载）。若其中一个已经完整传完
+    并标记 downloaded，另一个被取消的请求不能把状态回退成 aborted，否则前端会误报"下载已中断"。
+    """
+    with _PACK_TASK_LOCK:
+        task = _PACK_TASKS.get(task_id)
+        if task is not None and task.get('status') == 'downloaded':
+            return
+    _pack_progress_update(task_id, 100, status='aborted', phase='aborted')
+
+
 @app.route('/api/download/batch/download', methods=['GET'])
 def api_download_batch_download():
-    """下载已打包好的 zip 文件（原生流式）。
+    """下载已打包好的 zip 文件（支持重复下载与断点续传）。
+
     状态流转：done -> downloading -> downloaded(传完) / aborted(客户端取消或断开)。
-    终态任务记录保留一段时间供前端轮询取消检测结果，由过期清理机制兜底删除。"""
+
+    关键点（移动端 0 字节卡住的根因）：
+      1. 临时 zip 不在单次传输结束时删除。手机浏览器下载管理器常见的"先探测/先取消再重试"、
+         并发发起两个请求、断点续传都会二次请求同一任务；之前第一次传完就删文件，
+         第二次只能拿到 409，下载栏里就是一个 0 字节、永远不动的文件。
+         zip 改为由 _cleanup_expired_pack_tasks 按过期时间统一回收。
+      2. 已完成/传输中/中断过的任务都允许再次下载，不再只认 status == 'done'。
+      3. 支持 Range 请求（206），手机下载管理器断点续传、分片请求需要它。
+    """
     task_id = request.args.get('task_id', '')
     with _PACK_TASK_LOCK:
         task = _PACK_TASKS.get(task_id)
     if task is None:
         return jsonify({'error': '任务不存在'}), 404
-    if task.get('status') != 'done' or not task.get('zip_path') or not os.path.exists(task['zip_path']):
+
+    zip_path = task.get('zip_path')
+    # 打包出错的任务没有 zip_path；done/downloading/downloaded/aborted 一律允许下载
+    if not zip_path or not os.path.exists(zip_path):
         return jsonify({'error': '打包未完成'}), 409
 
-    zip_path = task['zip_path']
     # 显式给出 Content-Length：浏览器据此显示下载进度条。
     # 不设置时 Werkzeug 会用 Transfer-Encoding: chunked 流式发送，浏览器拿不到总大小，
     # 下载进度条就一直是"未知大小"（用户反馈的"进度条不走"）。
@@ -735,40 +971,58 @@ def api_download_batch_download():
     except OSError:
         return jsonify({'error': '打包文件已失效'}), 410
 
-    def generate():
+    rng = _parse_range_header(request.headers.get('Range'), zip_size)
+    if rng is None:
+        resp = Response('', mimetype='application/zip', status=416)
+        resp.headers['Content-Range'] = 'bytes */%d' % zip_size
+        return resp
+    if rng is False:
+        start, end = 0, zip_size - 1
+    else:
+        start, end = rng
+
+    def generate(offset, length, whole):
         # 传输开始：标记 downloading（浏览器已开始接收数据）
         _pack_progress_update(task_id, 100, status='downloading', phase='downloading')
         try:
             with open(zip_path, 'rb') as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
+                if offset:
+                    f.seek(offset)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
                     if not chunk:
                         break
+                    remaining -= len(chunk)
                     yield chunk
-            _pack_progress_update(task_id, 100, status='downloaded', phase='downloaded')
+            # 只有整份文件传完才算 downloaded；分段（Range/断点续传）只传了一部分，
+            # 标成"已完成"会误导前端进度监控，这里保持 downloading 交给后续请求推进。
+            if whole:
+                _pack_progress_update(task_id, 100, status='downloaded', phase='downloaded')
         except GeneratorExit:
-            # 客户端断开（浏览器下载框点了取消 / 连接中断）
-            _pack_progress_update(task_id, 100, status='aborted', phase='aborted')
+            # 客户端断开（浏览器下载框点了取消 / 连接中断）；zip 保留，允许用户重试
+            _mark_aborted_if_not_downloaded(task_id)
             raise
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            _pack_progress_update(task_id, 100, status='aborted', phase='aborted')
-        finally:
-            # 无论传完还是中途取消，都删除临时 zip；任务记录保留终态供前端查询
-            try:
-                os.unlink(zip_path)
-            except OSError:
-                pass
+            _mark_aborted_if_not_downloaded(task_id)
 
-    resp = Response(
-        generate(),
-        mimetype='application/zip',
-        headers={
-            'Content-Disposition': 'attachment; filename="download.zip"',
-        },
-    )
-    resp.headers['Content-Length'] = str(zip_size)
-    # 明确告知不缓冲、可断点感知：让浏览器按 Content-Length 绘制进度
-    resp.headers['Accept-Ranges'] = 'none'
+    headers = {
+        'Content-Disposition': 'attachment; filename="download.zip"',
+        # 声明支持断点续传：手机下载器因此可以续传而不是留下 0 字节文件
+        'Accept-Ranges': 'bytes',
+    }
+    if rng is False:
+        resp = Response(generate(0, zip_size, True), mimetype='application/zip', headers=headers)
+        resp.headers['Content-Length'] = str(zip_size)
+    else:
+        resp = Response(
+            generate(start, end - start + 1, False),
+            mimetype='application/zip',
+            status=206,
+            headers=headers,
+        )
+        resp.headers['Content-Range'] = 'bytes %d-%d/%d' % (start, end, zip_size)
+        resp.headers['Content-Length'] = str(end - start + 1)
     return resp
 
 
@@ -1274,6 +1528,7 @@ def api_admin_move():
 
 
 if __name__ == '__main__':
+    prepare_resources()
     config = load_config()
     port = config.get('port', 8080)
     if is_port_in_use(port):

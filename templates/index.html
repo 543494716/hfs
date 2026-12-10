@@ -2240,7 +2240,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         <div class="header-left">
             <span style="font-size:24px;">⚡</span>
             <h1>HFS 文件管理器</h1>
-            <span class="version-badge" id="app-version" title="当前版本">v1.0.0</span>
+            <span class="version-badge" id="app-version" title="当前版本">v1.1.0</span>
         </div>
         <div class="header-center">
             <div class="search-box">
@@ -2707,10 +2707,19 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     }
     
     function clearSearch() {
-        searchKeyword = '';
-        document.getElementById('search-input').value = '';
-        document.querySelector('.search-clear').style.display = 'none';
+        clearSearchSilently();
         loadFiles();
+    }
+    
+    // 只清空搜索框与关键字，不触发刷新（供文件夹跳转时调用）
+    function clearSearchSilently() {
+        searchKeyword = '';
+        var input = document.getElementById('search-input');
+        if (input) {
+            input.value = '';
+            var clearBtn = input.parentNode.querySelector('.search-clear');
+            if (clearBtn) clearBtn.style.display = 'none';
+        }
     }
     
     function renderFiles(items) {
@@ -2817,6 +2826,8 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     function navigate(encodedPath) { 
         currentPath = decodeURIComponent(encodedPath); 
         selectedItems = []; 
+        // 跳转到新文件夹时清空顶部搜索框，避免搜索词残留导致看不到目录内容
+        clearSearchSilently();
         loadFiles(); 
     }
     
@@ -2894,7 +2905,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     }
     
     // 批量/文件夹下载（普通+管理员模式通用）：显示"压缩进度条"大弹窗（蓝底红字）。
-    // 流程：prepare(开始打包) -> 轮询 progress(压缩进度) -> 打包成功 -> 原生 <a> 触发下载 -> 监控下载终态（取消/完成）。
+    // 流程：prepare(开始打包) -> 轮询 progress(压缩进度) -> 打包成功 -> 用户点"点击下载" -> 监控下载终态（取消/完成）。
     // prepareUrl：启动打包的接口地址；requestBody：POST 的 JSON 内容（普通模式只带 files，管理员模式带 password 和 files）。
     function triggerZipDownload(prepareUrl, requestBody, fileName) {
         var overlay = document.createElement('div');
@@ -2908,14 +2919,42 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             '<div class="zipdl-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#ff3b3b,#ff0000);transition:width .15s;"></div>' +
             '</div>' +
             '<div class="zipdl-text" style="margin-top:10px;text-align:center;font-size:15px;font-weight:600;color:#ffdcdc;">压缩中 0%</div>' +
+            '<div class="zipdl-done" style="display:none;margin-top:18px;text-align:center;">' +
+            '<button class="zipdl-go" style="padding:12px 34px;font-size:17px;font-weight:700;color:#ffffff;' +
+            'background:linear-gradient(90deg,#ff3b3b,#ff0000);border:none;border-radius:8px;cursor:pointer;">' +
+            '⬇️ 点击下载</button>' +
+            '<div class="zipdl-hint" style="margin-top:10px;font-size:12px;color:#ffdcdc;line-height:1.5;">' +
+            '若点击后下载栏一直是 0 字节，请再点一次“点击下载”<br>（服务端已保留压缩包，可重复下载）</div>' +
+            '<button class="zipdl-close" style="margin-top:14px;padding:7px 20px;font-size:13px;color:#ffffff;' +
+            'background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.45);border-radius:6px;cursor:pointer;">' +
+            '关闭</button>' +
+            '</div>' +
             '</div>';
         document.body.appendChild(overlay);
 
         var bar = overlay.querySelector('.zipdl-bar');
         var text = overlay.querySelector('.zipdl-text');
+        var doneBox = overlay.querySelector('.zipdl-done');
+        var goBtn = overlay.querySelector('.zipdl-go');
+        overlay.querySelector('.zipdl-close').onclick = function() {
+            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        };
 
         function close() {
             if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        }
+
+        // 用原生 <a> 在当前用户手势里触发下载。
+        // 关键：不能再用 fetch 回调里静默 a.click()——手机浏览器会把"非用户手势"的下载
+        // 静默拦掉，表现就是下载栏里出现一个 0 字节、永远不动的文件。
+        function startDownload(taskId) {
+            var a = document.createElement('a');
+            a.href = '/api/download/batch/download?task_id=' + encodeURIComponent(taskId);
+            a.download = fileName;
+            a.rel = 'noopener';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
         }
         function setProgress(pct, msg) {
             pct = Math.max(0, Math.min(100, pct || 0));
@@ -2940,20 +2979,15 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                 showNotification('打包失败', 'error');
                 return;
             }
-            // 打包完成：只提示打包成功，不断言"已开始下载"（用户可能取消浏览器下载框）
+            // 打包完成：显示"点击下载"按钮，把下载动作交回用户手势
             setProgress(100, '打包成功');
-            close();
-            showNotification('打包成功', 'success', 1500);
-            // 用原生 <a> 触发流式下载已打包好的 zip（不占内存，移动端友好）
-            var a = document.createElement('a');
-            a.href = '/api/download/batch/download?task_id=' + encodeURIComponent(result.taskId);
-            a.download = fileName;
-            a.rel = 'noopener';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            // 监控下载终态：浏览器下载框点"取消"时服务端连接中断（aborted），传完为 downloaded
-            monitorDownloadState(result.taskId);
+            bar.style.background = 'linear-gradient(90deg,#28a745,#198754)';
+            doneBox.style.display = 'block';
+            goBtn.onclick = function() {
+                startDownload(result.taskId);
+                // 监控下载终态：浏览器下载框点"取消"时服务端连接中断（aborted），传完为 downloaded
+                monitorDownloadState(result.taskId);
+            };
         })
         ['catch'](function(error) {
             close();
@@ -2964,25 +2998,31 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     // 监控下载任务的最终状态：
     // aborted = 用户在浏览器下载框点了取消（或传输中断）；downloaded = 传输完整完成。
     // 说明：服务端在浏览器开始接收数据后把任务标为 downloading，取消会导致连接断开并被标记 aborted。
+    // 服务端已保留临时 zip，所以 aborted 后用户可直接再点"点击下载"重试，无需重新压缩。
     function monitorDownloadState(taskId) {
+        window._zipdlMonitor = window._zipdlMonitor || {};
+        if (window._zipdlMonitor[taskId]) clearInterval(window._zipdlMonitor[taskId]);
         var elapsed = 0;
         var timer = setInterval(function() {
             elapsed += 600;
-            if (elapsed > 180000) { clearInterval(timer); return; } // 最长监控 3 分钟（大文件传输中）
+            if (elapsed > 180000) { clearInterval(timer); delete window._zipdlMonitor[taskId]; return; } // 最长监控 3 分钟（大文件传输中）
             fetch('/api/download/batch/progress?task_id=' + encodeURIComponent(taskId))
                 .then(function(res) { return res.json(); })
                 .then(function(data) {
-                    if (!data.success) { clearInterval(timer); return; }
+                    if (!data.success) { clearInterval(timer); delete window._zipdlMonitor[taskId]; return; }
                     if (data.status === 'aborted') {
                         clearInterval(timer);
-                        showNotification('下载已取消', 'warning');
+                        delete window._zipdlMonitor[taskId];
+                        showNotification('下载已中断，可再点一次“点击下载”重试', 'warning');
                     } else if (data.status === 'downloaded') {
                         clearInterval(timer);
+                        delete window._zipdlMonitor[taskId];
                         showNotification('下载完成', 'success');
                     }
                 })
-                ['catch'](function() { clearInterval(timer); });
+                ['catch'](function() { clearInterval(timer); delete window._zipdlMonitor[taskId]; });
         }, 600); // 600ms 轮询一次
+        window._zipdlMonitor[taskId] = timer;
     }
 
     // 轮询打包进度，返回 { taskId, status }。onProgress(pct, label) 用于回调节点更新。
@@ -4279,7 +4319,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             '<div class="header-left">' +
             '<span style="font-size:24px;">🔐</span>' +
             '<h1>管理员文件管理器</h1>' +
-            '<span class="version-badge" id="app-version">v1.0.0</span>' +
+            '<span class="version-badge" id="app-version">v1.1.0</span>' +
             '</div>' +
             '<div class="header-center">' +
             '<div class="search-box">' +
@@ -4371,9 +4411,9 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         if (!parentPath) {
             adminNavigateToDrives();
         } else if (parentPath.length === 2 && parentPath[1] === ':') {
-            adminNavigate(parentPath + '\\');
+            adminNavigateTo(parentPath + '\\');
         } else {
-            adminNavigate(parentPath);
+            adminNavigateTo(parentPath);
         }
     }
     
@@ -4385,6 +4425,8 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     }
     
     function adminNavigateToDrives() {
+        // 跳到“我的电脑”也属于文件夹跳转，同样清空搜索框
+        clearAdminSearchSilently();
         fetch('/api/admin/list_drives')
         .then(function(response) { return response.json(); })
         .then(function(data) {
@@ -4411,7 +4453,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                 var tr = document.createElement('tr');
                 tr.innerHTML = 
                     '<td><input type="checkbox" class="admin-item-checkbox" data-path="' + escapeHtml(drive.path) + '" onchange="updateAdminSelectedCount()"></td>' +
-                    '<td><div class="file-name-cell file-clickable" onclick="adminNavigate(\'' + escapedPath + '\')"><span class="file-icon">📂</span><span>' + drive.name + '</span></div></td>' +
+                    '<td><div class="file-name-cell file-clickable" onclick="adminNavigateTo(\'' + escapedPath + '\')"><span class="file-icon">📂</span><span>' + drive.name + '</span></div></td>' +
                     '<td></td>' +
                     '<td></td>' +
                     '<td></td>';
@@ -4428,6 +4470,12 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         
         document.getElementById('admin-btn-back').style.display = 'none';
         document.getElementById('admin-breadcrumb').innerHTML = '<button class="btn-back" id="admin-btn-back" onclick="adminGoBack()" style="display:none">⬅️ 返回上一级</button><a href="#" onclick="adminNavigateToDrives()">💻 我的电脑</a>';
+    }
+    
+    // 文件夹跳转专用入口：跳转前清空顶部搜索框，避免搜索词残留导致看不到目录内容
+    function adminNavigateTo(path) {
+        clearAdminSearchSilently();
+        adminNavigate(path);
     }
     
     function adminNavigate(path) {
@@ -4476,7 +4524,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             var tr = document.createElement('tr');
             tr.innerHTML = 
                 '<td><input type="checkbox" class="admin-item-checkbox" data-path="' + escapeHtml(item.path) + '" onchange="updateAdminSelectedCount()"></td>' +
-                '<td><div class="file-name-cell ' + clickableClass + '" onclick="' + (item.is_dir ? 'adminNavigate(\'' + escapedPath + '\')' : 'adminDownloadSingle(\'' + escapedPath + '\')') + '"><span class="file-icon">' + (item.is_dir ? '📂' : getFileIcon(item.name)) + '</span><span title="' + escapedName + '">' + escapedName + '</span></div></td>' +
+                '<td><div class="file-name-cell ' + clickableClass + '" onclick="' + (item.is_dir ? 'adminNavigateTo(\'' + escapedPath + '\')' : 'adminDownloadSingle(\'' + escapedPath + '\')') + '"><span class="file-icon">' + (item.is_dir ? '📂' : getFileIcon(item.name)) + '</span><span title="' + escapedName + '">' + escapedName + '</span></div></td>' +
                 '<td>' + formatSize(item.size) + '</td>' +
                 '<td>' + item.mtime + '</td>' +
                 '<td><div class="action-btn-group">' +
@@ -4509,7 +4557,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                     currentPath = currentPath ? currentPath + part + '\\' : part;
                 }
                 
-                breadcrumbHtml += '<span class="sep"> / </span><a href="#" onclick="adminNavigate(\'' + currentPath.replace(/\\/g, '\\\\') + '\')">' + part + '</a>';
+                breadcrumbHtml += '<span class="sep"> / </span><a href="#" onclick="adminNavigateTo(\'' + currentPath.replace(/\\/g, '\\\\') + '\')">' + part + '</a>';
             }
         }
         
@@ -5020,11 +5068,19 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     }
     
     function clearAdminSearch() {
-        adminSearchKeyword = '';
-        document.getElementById('admin-search-input').value = '';
-        var clearBtn = document.querySelector('.search-clear');
-        if (clearBtn) clearBtn.style.display = 'none';
+        clearAdminSearchSilently();
         if (adminCurrentPath) adminNavigate(adminCurrentPath);
+    }
+    
+    // 只清空搜索框与关键字，不触发刷新（供文件夹跳转时调用）
+    function clearAdminSearchSilently() {
+        adminSearchKeyword = '';
+        var input = document.getElementById('admin-search-input');
+        if (input) {
+            input.value = '';
+            var clearBtn = input.parentNode.querySelector('.search-clear');
+            if (clearBtn) clearBtn.style.display = 'none';
+        }
     }
     
     var adminSortByField = 'name';
@@ -5149,7 +5205,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     });
     
     // =========== 版本号：从后端 /api/version 拉取（唯一数据源 app.py 的 APP_VERSION） ===========
-    window.APP_VERSION = '1.0.0';
+    window.APP_VERSION = '1.1.0';
     function loadAppVersion() {
         fetch('/api/version')
             .then(function(r) { return r.json(); })
@@ -5162,7 +5218,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                     });
                 }
             })
-            .catch(function() { /* 拉取失败时保留页面内置的 v1.0.0 */ });
+            .catch(function() { /* 拉取失败时保留页面内置的 v1.1.0 */ });
     }
     loadAppVersion();
 

@@ -15,6 +15,9 @@ hfs_uploads/
 hfs_stream_*.zip
 hfs_zip_*.zip
 
+# ===== exe 运行时落盘的静态资源副本（由程序自动生成）=====
+hfs_resources/
+
 # ===== 密码哈希（禁止入库）=====
 hfs_password.hash
 hfs_admin_password.hash

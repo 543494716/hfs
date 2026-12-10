@@ -17,15 +17,42 @@ ADMIN_PASSWORD_FILE = 'hfs_admin_password.hash'
 def get_app_version():
     try:
         import app as _app
-        return getattr(_app, 'APP_VERSION', '1.0.0')
+        return getattr(_app, 'APP_VERSION', '1.1.0')
     except Exception:
-        return '1.0.0'
+        return '1.1.0'
 
 APP_VERSION = get_app_version()
 
+def get_app_dir():
+    """程序所在目录：exe 模式为 exe 所在目录，源码模式为脚本所在目录。"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+RESOURCE_DIR_NAME = 'hfs_resources'
+
+def get_local_resource_dir():
+    """兜底资源目录：与 app.py 保持一致，程序目录不可写时使用。"""
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'HFSManager', RESOURCE_DIR_NAME)
+
 def get_resource_path(filename):
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, filename)
+    """资源路径：与 app.py 保持一致，优先落盘资源目录，最后退回 _MEIPASS。"""
+    candidates = [
+        os.path.join(get_app_dir(), RESOURCE_DIR_NAME, filename),
+        os.path.join(get_local_resource_dir(), filename),
+        os.path.join(get_app_dir(), filename),
+        os.path.join(getattr(sys, '_MEIPASS', get_app_dir()), filename),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[-1]
+
+def get_data_path(filename):
+    """可写数据（配置 / 密码哈希）路径：exe 模式放程序目录，源码模式放当前目录。"""
+    if getattr(sys, 'frozen', False):
+        return os.path.join(get_app_dir(), filename)
     return filename
 
 def get_all_local_ips():
@@ -66,7 +93,14 @@ class HFSManager:
         self.root.geometry("650x580")
         self.root.resizable(True, True)
         self.root.minsize(500, 450)
-        
+
+        # 程序一启动就把内嵌资源同步到稳定目录，首次同步较慢时不至于影响页面访问
+        try:
+            import app as _app
+            _app.prepare_resources()
+        except Exception:
+            pass
+
         icon_path = get_resource_path('hfs_icon.ico')
         if os.path.exists(icon_path):
             self.root.iconbitmap(icon_path)
@@ -79,7 +113,12 @@ class HFSManager:
         self.create_widgets()
         
     def load_config(self):
-        config_path = get_resource_path(CONFIG_FILE)
+        # 配置读写固定在可写位置（exe 旁），避免随 %TEMP% 解包目录被清理而丢失
+        config_path = get_data_path(CONFIG_FILE)
+        if not os.path.exists(config_path):
+            bundled_path = get_resource_path(CONFIG_FILE)
+            if os.path.exists(bundled_path):
+                config_path = bundled_path
         if os.path.exists(config_path):
             with open(config_path, 'r') as f:
                 self.config = json.load(f)
@@ -93,7 +132,7 @@ class HFSManager:
             self.config = {'port': 80, 'shared_dir': get_default_dir()}
     
     def save_config(self):
-        config_path = get_resource_path(CONFIG_FILE)
+        config_path = get_data_path(CONFIG_FILE)
         with open(config_path, 'w') as f:
             json.dump(self.config, f)
     
@@ -260,22 +299,24 @@ class HFSManager:
             self.config['shared_dir'] = shared_dir
             self.save_config()
             
+            password_path = get_data_path(PASSWORD_FILE)
             if password:
-                with open(PASSWORD_FILE, 'w') as f:
+                with open(password_path, 'w') as f:
                     f.write(hashlib.sha256(password.encode()).hexdigest())
                 self.add_log("管理密码已设置")
             else:
-                if os.path.exists(PASSWORD_FILE):
-                    os.remove(PASSWORD_FILE)
+                if os.path.exists(password_path):
+                    os.remove(password_path)
                     self.add_log("管理密码已清除")
             
+            admin_path = get_data_path(ADMIN_PASSWORD_FILE)
             if admin_password:
-                with open(ADMIN_PASSWORD_FILE, 'w') as f:
+                with open(admin_path, 'w') as f:
                     f.write(hashlib.sha256(admin_password.encode()).hexdigest())
                 self.add_log("管理员密码已设置")
             else:
-                if os.path.exists(ADMIN_PASSWORD_FILE):
-                    os.remove(ADMIN_PASSWORD_FILE)
+                if os.path.exists(admin_path):
+                    os.remove(admin_path)
                     self.add_log("管理员密码已清除")
             
             # 端口冲突检测
@@ -296,6 +337,12 @@ class HFSManager:
                     return
             
             self.add_log(f"启动服务器: 端口 {port}, 目录 {shared_dir}")
+
+            # 先把静态资源同步到稳定目录，保证运行中不受 %TEMP% 清理影响
+            app.prepare_resources()
+            resources_dir = app.get_resource_path('templates')
+            if not os.path.isdir(resources_dir):
+                self.add_log("警告: 前端资源缺失，页面可能无法打开")
             
             app.set_shared_dir(shared_dir)
             
