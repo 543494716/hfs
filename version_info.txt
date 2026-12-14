@@ -18,12 +18,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'HFS'),
           StringStruct('FileDescription', 'HFS 文件管理器'),
-          StringStruct('FileVersion', '1.1.5.0'),
+          StringStruct('FileVersion', '1.1.5'),
           StringStruct('InternalName', 'HFSManager'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 HFS'),
           StringStruct('OriginalFilename', 'HFSManager.exe'),
           StringStruct('ProductName', 'HFS 文件管理器'),
-          StringStruct('ProductVersion', '1.1.5.0')
+          StringStruct('ProductVersion', '1.1.5')
         ]
       )
     ]),
