@@ -464,6 +464,12 @@
         .upload-area p { font-size: 16px; color: #666; margin: 0; }
         .upload-progress { margin-top: 16px; display: none; }
         .upload-progress.active { display: block; }
+        .verify-option {
+            display: block; margin-top: 12px; font-size: 13px; color: #555;
+            cursor: pointer; user-select: none;
+        }
+        .verify-option input { vertical-align: middle; margin-right: 4px; }
+        .verify-option small { color: #999; }
         .progress-item {
             margin-bottom: 8px; padding: 8px 12px;
             background: #f5f5f5; 
@@ -506,6 +512,24 @@
         }
         .progress-item.success .progress-status { color: #38a169; }
         .progress-item.error .progress-status { color: #e53e3e; }
+        .progress-item.paused { background: #fff8e6; }
+        .progress-item.paused .progress-bar { background: #d69e2e; }
+        /* 网络中断：可恢复状态，保留"继续"按钮 */
+        .progress-item.interrupted { background: #fff5f5; }
+        .progress-item.interrupted .progress-bar { background: #e53e3e; }
+        .progress-item.interrupted .progress-percent { color: #c53030; }
+        /* 每个进度项右侧的 暂停/继续/取消 小按钮 */
+        .progress-actions { float: right; white-space: nowrap; }
+        .progress-btn {
+            display: inline-block; margin-left: 4px; padding: 2px 8px;
+            font-size: 12px; line-height: 16px; cursor: pointer;
+            border: 1px solid #cbd5e0; background: #fff; color: #4a5568;
+            -webkit-border-radius: 4px;
+            border-radius: 4px;
+            font-family: inherit;
+        }
+        .progress-btn:hover { border-color: #337ab7; color: #337ab7; }
+        .progress-btn.danger:hover { border-color: #e53e3e; color: #e53e3e; }
         .hidden { display: none !important; }
         .notification {
             position: fixed; 
@@ -2240,7 +2264,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         <div class="header-left">
             <span style="font-size:24px;">⚡</span>
             <h1>HFS 文件管理器</h1>
-            <span class="version-badge" id="app-version" title="当前版本">v1.1.0</span>
+            <span class="version-badge" id="app-version" title="当前版本">v1.1.5</span>
         </div>
         <div class="header-center">
             <div class="search-box">
@@ -2517,76 +2541,105 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         };
     }
     
+    // MD5 常量表提到模块级：原来写在 processBlock 里，每 64 字节重算一次
+    // Math.sin，1GB 文件要算十几亿次三角函数，是上传前"长时间停顿"的主因。
+    var MD5_K = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+    ];
+    var MD5_S = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+    ];
+    
+    // 手写 UTF-8 编码：旧实现用 Uint16Array，"abc" 会变成 61 00 62 00 63 00，
+    // 中文和 emoji 也算错，导致字符串哈希全部偏离标准值
+    function md5Utf8Bytes(str) {
+        var out = [];
+        for (var i = 0; i < str.length; i++) {
+            var c = str.charCodeAt(i);
+            if (c < 0x80) {
+                out.push(c);
+            } else if (c < 0x800) {
+                out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+            } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+                var c2 = str.charCodeAt(i + 1);
+                if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+                    var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+                    out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
+                             0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                    i++;
+                } else {
+                    out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+                }
+            } else {
+                out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+            }
+        }
+        return new Uint8Array(out);
+    }
+    
     function MD5() {
-        this.state = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476];
-        this.buffer = [];
-        this.bitLength = 0;
+        this.state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+        this.buffer = new Uint8Array(64);
+        this.bufferLen = 0;
+        this.totalBytes = 0;
     }
     
     MD5.prototype.update = function(data) {
+        var bytes;
         if (typeof data === 'string') {
-            data = this.stringToArrayBuffer(data);
+            bytes = md5Utf8Bytes(data);
+        } else if (data instanceof Uint8Array) {
+            bytes = data;
+        } else if (data && data.byteLength !== undefined) {
+            bytes = new Uint8Array(data);
+        } else {
+            bytes = new Uint8Array(data);
         }
-        var array;
-        try {
-            array = new Uint8Array(data);
-        } catch (e) {
-            array = this.toByteArray(data);
-        }
-        this.bitLength += array.length * 8;
         
-        for (var i = 0; i < array.length; i++) {
-            this.buffer.push(array[i]);
-            if (this.buffer.length === 64) {
-                this.processBlock();
-                this.buffer = [];
+        this.totalBytes += bytes.length;
+        var pos = 0;
+        
+        // 先把上次残留的半个块填满
+        if (this.bufferLen > 0) {
+            var need = 64 - this.bufferLen;
+            if (bytes.length < need) {
+                this.buffer.set(bytes, this.bufferLen);
+                this.bufferLen += bytes.length;
+                return this;
             }
+            this.buffer.set(bytes.subarray(0, need), this.bufferLen);
+            this.processBlockBytes(this.buffer, 0);
+            this.bufferLen = 0;
+            pos = need;
+        }
+        
+        // 整块直接在原始数据上处理，不再逐字节复制
+        while (pos + 64 <= bytes.length) {
+            this.processBlockBytes(bytes, pos);
+            pos += 64;
+        }
+        
+        // 尾巴留到下次
+        if (pos < bytes.length) {
+            this.buffer.set(bytes.subarray(pos), 0);
+            this.bufferLen = bytes.length - pos;
         }
         return this;
     };
     
-    MD5.prototype.stringToArrayBuffer = function(str) {
-        var buffer = new ArrayBuffer(str.length * 2);
-        var view = new Uint16Array(buffer);
-        for (var i = 0; i < str.length; i++) {
-            view[i] = str.charCodeAt(i);
-        }
-        return buffer;
-    };
-    
-    MD5.prototype.toByteArray = function(data) {
-        var result = [];
-        var len = data.byteLength || data.length;
-        var view = new DataView(data);
-        for (var i = 0; i < len; i++) {
-            result.push(view.getUint8(i));
-        }
-        return result;
-    };
-    
-    MD5.prototype.processBlock = function() {
-        var M = [];
-        for (var i = 0; i < 16; i++) {
-            M[i] = (this.buffer[i * 4] << 24) |
-                   (this.buffer[i * 4 + 1] << 16) |
-                   (this.buffer[i * 4 + 2] << 8) |
-                   this.buffer[i * 4 + 3];
-        }
-        
-        var a = this.state[0];
-        var b = this.state[1];
-        var c = this.state[2];
-        var d = this.state[3];
-        
-        var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-                   5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-                   4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-                   6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
-        
-        var K = [];
-        for (var i = 0; i < 64; i++) {
-            K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * Math.pow(2, 32));
-        }
+    MD5.prototype.processBlockBytes = function(buf, off) {
+        var a = this.state[0], b = this.state[1], c = this.state[2], d = this.state[3];
+        var K = MD5_K, S = MD5_S;
         
         for (var i = 0; i < 64; i++) {
             var f, g;
@@ -2595,20 +2648,27 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                 g = i;
             } else if (i < 32) {
                 f = (d & b) | (~d & c);
-                g = (5 * i + 1) % 16;
+                g = (5 * i + 1) & 15;
             } else if (i < 48) {
                 f = b ^ c ^ d;
-                g = (3 * i + 5) % 16;
+                g = (3 * i + 5) & 15;
             } else {
                 f = c ^ (b | ~d);
-                g = (7 * i) % 16;
+                g = (7 * i) & 15;
             }
             
-            var temp = d;
+            // MD5 规定 32 位字按小端序读取。旧实现按大端拼（<<24 / <<16 / <<8），
+            // 算出的是个假哈希，与后端 hashlib.md5 永远对不上 —— 上传必报"哈希不一致"
+            var o = off + g * 4;
+            var word = buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24);
+            
+            var tmp = d;
             d = c;
             c = b;
-            b = (b + this.leftRotate((a + f + K[i] + M[g]) >>> 0, S[i])) >>> 0;
-            a = temp;
+            var sum = (a + f + K[i] + word) >>> 0;
+            var sh = S[i];
+            b = (b + ((sum << sh) | (sum >>> (32 - sh)))) >>> 0;
+            a = tmp;
         }
         
         this.state[0] = (this.state[0] + a) >>> 0;
@@ -2617,49 +2677,51 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         this.state[3] = (this.state[3] + d) >>> 0;
     };
     
-    MD5.prototype.leftRotate = function(value, shift) {
-        return ((value << shift) | (value >>> (32 - shift))) >>> 0;
-    };
-    
     MD5.prototype.digest = function(encoding) {
         if (encoding === undefined) encoding = 'hex';
-        this.buffer.push(0x80);
-        while ((this.buffer.length % 64) !== 56) {
-            this.buffer.push(0x00);
+        
+        // 追加 0x80 与补零，凑到 56 (mod 64)
+        var rem = this.bufferLen;
+        var pad = new Uint8Array(rem < 56 ? 64 : 128);
+        pad.set(this.buffer.subarray(0, rem), 0);
+        pad[rem] = 0x80;
+        
+        // 末尾 8 字节写总位数（64 位小端）
+        var bits = this.totalBytes * 8;
+        var bitsLo = bits >>> 0;
+        var bitsHi = Math.floor(bits / 4294967296) >>> 0;
+        var end = pad.length - 8;
+        pad[end] = bitsLo & 0xff;
+        pad[end + 1] = (bitsLo >>> 8) & 0xff;
+        pad[end + 2] = (bitsLo >>> 16) & 0xff;
+        pad[end + 3] = (bitsLo >>> 24) & 0xff;
+        pad[end + 4] = bitsHi & 0xff;
+        pad[end + 5] = (bitsHi >>> 8) & 0xff;
+        pad[end + 6] = (bitsHi >>> 16) & 0xff;
+        pad[end + 7] = (bitsHi >>> 24) & 0xff;
+        
+        for (var p = 0; p < pad.length; p += 64) {
+            this.processBlockBytes(pad, p);
         }
         
-        var bits = this.bitLength;
-        for (var i = 7; i >= 0; i--) {
-            this.buffer.push((bits >>> (8 * i)) & 0xFF);
-        }
-        
-        while (this.buffer.length >= 64) {
-            this.processBlock();
-            this.buffer = this.buffer.slice(64);
-        }
-        
-        var hash = [];
-        for (var i = 0; i < this.state.length; i++) {
-            var word = this.state[i];
-            for (var j = 3; j >= 0; j--) {
-                hash.push((word >>> (8 * j)) & 0xFF);
-            }
+        var out = new Uint8Array(16);
+        for (var i = 0; i < 4; i++) {
+            var w = this.state[i];
+            out[i * 4] = w & 0xff;
+            out[i * 4 + 1] = (w >>> 8) & 0xff;
+            out[i * 4 + 2] = (w >>> 16) & 0xff;
+            out[i * 4 + 3] = (w >>> 24) & 0xff;
         }
         
         if (encoding === 'hex') {
             var hexStr = '';
-            for (var i = 0; i < hash.length; i++) {
-                var hex = hash[i].toString(16);
-                if (hex.length === 1) hex = '0' + hex;
-                hexStr += hex;
+            for (var j = 0; j < 16; j++) {
+                var h = out[j].toString(16);
+                hexStr += h.length === 1 ? '0' + h : h;
             }
             return hexStr;
         }
-        try {
-            return new Uint8Array(hash);
-        } catch (e) {
-            return hash;
-        }
+        return out;
     };
     
     var currentPath = '.';
@@ -2895,6 +2957,11 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         var path = decodeURIComponent(encodedPath);
         // 使用原生 <a> 直链触发浏览器流式下载，避免 fetch+blob 把整个文件读进内存
         // 这对手机端大文件（如 .apk）下载至关重要：移动端浏览器对 blob 下载有内存上限
+        //
+        // 暂停/继续：交给浏览器自带下载管理器。服务端已声明 Accept-Ranges: bytes
+        // 并实现 206 分段响应，浏览器下载框里的"暂停/继续"、"断点续传"都能正常工作。
+        // 取消：同样在浏览器下载管理器里点取消，服务端会收到连接断开。
+        // 这里不再自建下载器，因为那需要把整份数据读进内存，大文件会直接崩。
         var a = document.createElement('a');
         a.href = '/api/download/single?path=' + encodeURIComponent(path);
         a.download = path.split('/').pop();
@@ -2902,6 +2969,21 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        
+        showDownloadTip();
+    }
+    
+    // 首次下载时提示一次"暂停/继续/取消在哪操作"，避免用户找不到按钮
+    var _downloadTipShown = false;
+    function showDownloadTip() {
+        if (_downloadTipShown) return;
+        _downloadTipShown = true;
+        showNotification(
+            '下载已开始。暂停 / 继续 / 取消请在浏览器「下载」面板中操作，' +
+            '中断后重新点击下载会从断点继续。',
+            'info',
+            6000
+        );
     }
     
     // 批量/文件夹下载（普通+管理员模式通用）：显示"压缩进度条"大弹窗（蓝底红字）。
@@ -2924,7 +3006,8 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             'background:linear-gradient(90deg,#ff3b3b,#ff0000);border:none;border-radius:8px;cursor:pointer;">' +
             '⬇️ 点击下载</button>' +
             '<div class="zipdl-hint" style="margin-top:10px;font-size:12px;color:#ffdcdc;line-height:1.5;">' +
-            '若点击后下载栏一直是 0 字节，请再点一次“点击下载”<br>（服务端已保留压缩包，可重复下载）</div>' +
+            '若点击后下载栏一直是 0 字节，请再点一次“点击下载”<br>（服务端已保留压缩包，可重复下载）<br>' +
+            '暂停 / 继续 / 取消请在浏览器下载面板中操作，中断后重试会从断点续传</div>' +
             '<button class="zipdl-close" style="margin-top:14px;padding:7px 20px;font-size:13px;color:#ffffff;' +
             'background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.45);border-radius:6px;cursor:pointer;">' +
             '关闭</button>' +
@@ -3093,6 +3176,10 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             '<div class="upload-icon">📂</div>' +
             '<p>点击选择文件夹上传<br><small>支持文件夹及其子文件夹上传</small></p>' +
             '</div>' +
+            '<label class="verify-option">' +
+            '<input type="checkbox" id="upload-verify-content">' +
+            ' 上传后校验文件完整性<small>（需读一遍文件，大文件会明显变慢）</small>' +
+            '</label>' +
             '<input type="file" id="upload-input" class="hidden" multiple>' +
             '<input type="file" id="folder-upload-input" class="hidden" multiple directory webkitdirectory mozdirectory>' +
             '<div class="upload-progress" id="upload-progress"></div>';
@@ -3459,202 +3546,557 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         }
     }
     
+    // 文件夹上传：同样走分块队列，这样每个文件都能暂停/继续/取消。
+    // 之前用单次 XHR 整文件上传，无法暂停，也无法断点续传。
     function uploadFilesWithPaths(files) {
         var progressContainer = document.getElementById('upload-progress');
         progressContainer.innerHTML = '';
         progressContainer.classList.add('active');
         
-        var totalFiles = files.length;
-        var uploadedFiles = 0;
+        var verifyEl = document.getElementById('upload-verify-content');
+        var verifyContent = !!(verifyEl && verifyEl.checked);
         
-        files.forEach(function(item, index) {
+        var totalFiles = files.length;
+        var doneFiles = 0;
+        var failedFiles = 0;
+        var settled = false;
+        
+        function finish() {
+            if (settled) return;
+            if (doneFiles + failedFiles < totalFiles) return;
+            settled = true;
+            if (doneFiles > 0) {
+                setTimeout(function() {
+                    closeModal();
+                    loadFiles();
+                }, 800);
+            }
+        }
+        
+        var queueIndex = 0;
+        function nextFile() {
+            if (queueIndex >= totalFiles) {
+                finish();
+                return;
+            }
+            var item = files[queueIndex++];
             var file = item.file;
             var relativePath = item.relativePath;
             
-            var progressItem = document.createElement('div');
-            progressItem.className = 'progress-item';
-            progressItem.innerHTML = 
-                '<span class="progress-filename">' + relativePath + '</span>' +
-                '<div class="progress-bar-container">' +
-                '<div class="progress-bar" style="width: 0%"></div>' +
-                '</div>' +
-                '<span class="progress-status">等待上传...</span>';
-            progressContainer.appendChild(progressItem);
-            
-            var formData = new FormData();
-            formData.append('file', file);
-            formData.append('path', currentPath);
-            formData.append('relative_path', relativePath);
-            
-            var xhr = new XMLHttpRequest();
-            xhr.open('POST', '/api/upload', true);
-            
-            xhr.upload.addEventListener('progress', function(e) {
-                if (e.lengthComputable) {
-                    var percent = Math.round((e.loaded / e.total) * 100);
-                    progressItem.querySelector('.progress-bar').style.width = percent + '%';
-                    progressItem.querySelector('.progress-status').textContent = percent + '%';
+            createUploadTask({
+                file: file,
+                container: progressContainer,
+                dirPath: currentPath,
+                displayName: relativePath,
+                verifyContent: verifyContent,
+                chunkUrl: '/api/upload/chunk',
+                ends: {
+                    chunk_info: '/api/upload/chunk_info',
+                    complete: '/api/upload/complete',
+                    abort: '/api/upload/abort'
+                },
+                // 续传键要带上相对路径，否则同目录下同名同大小的文件会撞键；
+                // complete 时也带上，服务端据此还原子目录结构
+                extraBody: function() { return { relative_path: relativePath }; },
+                onDone: function() {
+                    doneFiles++;
+                    nextFile();
+                },
+                onError: function(error) {
+                    failedFiles++;
+                    if (!(error && error.message === '已取消')) {
+                        var errMsg = error && error.message ? error.message
+                            : (typeof error === 'string' ? error : '未知错误');
+                        showNotification(relativePath + ' ' + errMsg, 'error');
+                    }
+                    nextFile();
                 }
             });
-            
-            xhr.addEventListener('load', function() {
-                uploadedFiles++;
-                if (xhr.status === 200) {
-                    progressItem.querySelector('.progress-status').textContent = '✓ 上传完成';
-                    progressItem.classList.add('success');
-                } else {
-                    var errMsg = '上传失败';
-                    try { var errData = JSON.parse(xhr.responseText); if (errData.error) errMsg = errData.error; } catch(e) {}
-                    progressItem.querySelector('.progress-status').textContent = '✗ ' + errMsg;
-                    progressItem.classList.add('error');
-                    showNotification(relativePath + ' ' + errMsg, 'error');
-                }
-                
-                if (uploadedFiles === totalFiles) {
-                    setTimeout(function() {
-                        closeModal();
-                        loadFiles();
-                    }, 1000);
-                }
-            });
-            
-            xhr.addEventListener('error', function() {
-                uploadedFiles++;
-                progressItem.querySelector('.progress-status').textContent = '✗ 网络错误';
-                progressItem.classList.add('error');
-                showNotification(relativePath + ' 网络错误，上传失败', 'error');
-                
-                if (uploadedFiles === totalFiles) {
-                    setTimeout(function() {
-                        closeModal();
-                        loadFiles();
-                    }, 1000);
-                }
-            });
-            
-            xhr.send(formData);
-        });
+        }
+        
+        nextFile();
     }
+    
+    // ===== 上传控制器：支持 暂停 / 继续 / 取消 =====
+    // 设计要点：
+    //   - 暂停 = 不再发起下一个分块请求（已发出的那一块照常落地），服务端保留分块
+    //   - 中断 = 网络故障（断网、超时、请求失败）。不是终态：保留分块与按钮，可恢复
+    //   - 继续 = 从服务端 chunk_info 重新探测已传块，接着传（哪怕暂停期间关过页面也能接上）
+    //   - 取消 = 调 abort 接口删除临时分块，下次必须从头传
+    //   - 上传本身串行：一个文件传完再传下一个，这样每个文件的按钮语义清晰
+    function createUploadTask(opts) {
+        var file = opts.file;
+        var container = opts.container;
+        var ends = opts.ends;               // {chunk_info, chunk, complete, abort}
+        var extraBody = opts.extraBody || function() { return {}; };
+        var chunkTimeoutMs = (typeof opts.chunkTimeoutMs === 'number')
+            ? opts.chunkTimeoutMs : 60000;
+        var chunkUrl = opts.chunkUrl;
+        var onDone = opts.onDone || function() {};
+        var onError = opts.onError || function() {};
+        var CHUNK_SIZE = 10 * 1024 * 1024;
+        var verifyContent = !!opts.verifyContent;
+        var dirPath = opts.dirPath || '.';
+
+        var item = document.createElement('div');
+        item.className = 'progress-item';
+        item.innerHTML =
+            '<span class="progress-filename">' + escapeHtml(opts.displayName || file.name) + '</span>' +
+            '<div class="progress-bar-container">' +
+            '<div class="progress-bar" style="width: 0%"></div>' +
+            '</div>' +
+            '<span class="progress-percent">准备中...</span>' +
+            '<span class="progress-actions"></span>';
+        container.appendChild(item);
+
+        var bar = item.querySelector('.progress-bar');
+        var percentEl = item.querySelector('.progress-percent');
+        var actionsEl = item.querySelector('.progress-actions');
+
+        var fileSize = file.size;
+        var chunkCount = Math.ceil(fileSize / CHUNK_SIZE) || 1;
+        // 文件夹上传时 displayName 是相对路径，要并入续传键：
+        // 否则 a/x.bin 与 b/x.bin（同名同大小同时间）会共用一个临时目录
+        var uploadId = makeUploadId(file, dirPath + '|' + (opts.displayName || file.name));
+
+        // loopEpoch：用递增序号作废"旧循环"。暂停时可能有一个块正在路上，
+        // resume() 会启动新循环；若不作废，那个在途请求回来后也会继续 step()，
+        // 两条循环并行会把同一块传两遍（表现为进度超 100%、分块数多于总数）。
+        var loopEpoch = 0;
+
+        // running | paused | interrupted | cancelled | done | error
+        // interrupted 是"可恢复的失败"：网络断了/请求失败，分块还在服务端，
+        // 网络恢复后能接着传。error 才是终态（如服务端拒绝、磁盘错误）。
+        var state = 'running';
+        var uploadedChunks = [];
+        var uploadedTotal = 0;
+
+        var setBar = function(pct) {
+            if (pct > 100) pct = 100;
+            bar.style.width = pct + '%';
+        };
+        var reportProgress = function(count) {
+            var pct = Math.round((count / chunkCount) * 100);
+            setBar(pct);
+            percentEl.textContent = pct + '%';
+        };
+
+        // 是否处于"用户可见的可恢复态"（这两种状态都要显示按钮并可被网络事件唤醒）
+        var isRecoverable = function() {
+            return state === 'paused' || state === 'interrupted';
+        };
+
+        function renderActions() {
+            if (state === 'done' || state === 'cancelled' || state === 'error') {
+                actionsEl.innerHTML = '';
+                return;
+            }
+            if (isRecoverable()) {
+                actionsEl.innerHTML =
+                    '<button class="progress-btn" data-act="resume">继续</button>' +
+                    '<button class="progress-btn danger" data-act="cancel">取消</button>';
+            } else {
+                actionsEl.innerHTML =
+                    '<button class="progress-btn" data-act="pause">暂停</button>' +
+                    '<button class="progress-btn danger" data-act="cancel">取消</button>';
+            }
+        }
+
+        actionsEl.addEventListener('click', function(e) {
+            var btn = e.target.closest ? e.target.closest('.progress-btn') : null;
+            if (!btn) return;
+            var act = btn.getAttribute('data-act');
+            if (act === 'pause') pause();
+            else if (act === 'resume') resume();
+            else if (act === 'cancel') cancel();
+        });
+
+        function clearStateClasses() {
+            item.classList.remove('paused');
+            item.classList.remove('interrupted');
+        }
+
+        function pause() {
+            if (state !== 'running') return;
+            state = 'paused';
+            clearStateClasses();
+            item.classList.add('paused');
+            percentEl.textContent = '已暂停 ' + uploadedTotal + '/' + chunkCount;
+            renderActions();
+        }
+
+        function resume() {
+            if (!isRecoverable()) return;
+            state = 'running';
+            item.classList.remove('paused');
+            item.classList.remove('interrupted');
+            renderActions();
+            percentEl.textContent = '恢复中...';
+            // 重新探测：中断/暂停期间页面可能被关过，服务端状态才是准的。
+            // 用 epoch 标记本次探测：探测期间用户若又点了取消/暂停，结果作废
+            var probeEpoch = ++loopEpoch;
+            probe().then(function() {
+                if (probeEpoch !== loopEpoch) return;
+                if (state === 'running') runLoop();
+            })['catch'](handleChunkError);
+        }
+
+        function cancel() {
+            if (state === 'cancelled' || state === 'done') return;
+            state = 'cancelled';
+            clearStateClasses();
+            percentEl.textContent = '已取消';
+            setBar(0);
+            renderActions();
+            // 丢弃服务端已传分块
+            var body = extraBody();
+            body.file_hash = uploadId;
+            fetch(ends.abort, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body)
+            })['catch'](function() {});
+            onError(new Error('已取消'));
+        }
+
+        // 终态失败：服务端明确拒绝、文件被删等，重试也没意义
+        function fail(error) {
+            if (state === 'cancelled') return;
+            state = 'error';
+            clearStateClasses();
+            item.classList.add('error');
+            percentEl.textContent = '✗ ' + ((error && error.message) || '失败');
+            renderActions();
+            onError(error);
+        }
+
+        // 网络类失败：不判死刑，进入可恢复的 interrupted，等网络恢复或用户点继续。
+        // 断网时浏览器抛 TypeError: Failed to fetch / NetworkError，无法区分，
+        // 所以一律按可恢复处理 —— 最坏情况是用户点继续再失败一次，成本很低。
+        function interrupt(reason) {
+            if (state === 'cancelled' || state === 'done' || state === 'error') return;
+            if (state === 'paused') return;   // 用户主动暂停，别覆盖成中断
+            state = 'interrupted';
+            clearStateClasses();
+            item.classList.add('interrupted');
+            percentEl.textContent = '⚠ 已中断 ' + uploadedTotal + '/' + chunkCount +
+                (reason ? '，' + reason : '');
+            renderActions();
+            // 不调用 onError：交给队列，避免整批被判定失败
+        }
+
+        // 判断错误是不是 HTTP 状态类（服务端拒绝）还是网络类
+        function handleChunkError(err) {
+            if (state === 'cancelled' || state === 'paused') return;
+            var msg = (err && err.message) || '';
+            // 我们的 sendChunk 用 "HTTP xxx" 标记服务端返回的非 2xx
+            if (msg.indexOf('HTTP ') === 0) {
+                fail(err);
+            } else {
+                interrupt(msg.indexOf('Failed to fetch') >= 0 ? '网络已断开' : '网络异常');
+            }
+        }
+
+        // 探测服务端已收分块
+        function probe() {
+            var body = extraBody();
+            body.file_hash = uploadId;
+            body.filename = file.name;
+            body.chunk_count = chunkCount;
+            body.path = dirPath;
+            return fetch(ends.chunk_info, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body)
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(info) {
+                if (info && info.error) throw new Error(info.error);
+                uploadedChunks = (info && info.uploaded_chunks) || [];
+                uploadedTotal = uploadedChunks.length;
+                if (uploadedTotal > 0 && uploadedTotal < chunkCount) {
+                    percentEl.textContent = '续传 ' + uploadedTotal + '/' + chunkCount;
+                }
+                reportProgress(uploadedTotal);
+            });
+        }
+
+        function sendChunk(chunkIndex) {
+            var start = chunkIndex * CHUNK_SIZE;
+            var end = Math.min(start + CHUNK_SIZE, fileSize);
+            var formData = new FormData();
+            var extra = extraBody();
+            for (var k in extra) {
+                if (Object.prototype.hasOwnProperty.call(extra, k)) {
+                    formData.append(k, extra[k]);
+                }
+            }
+            formData.append('path', dirPath);
+            formData.append('file_hash', uploadId);
+            formData.append('filename', file.name);
+            formData.append('chunk_index', chunkIndex);
+            formData.append('chunk', file.slice(start, end));
+
+            // 超时兜底：断网时 fetch 可能长时间挂起，进度条就会卡死在原地。
+            // 默认 60 秒没响应就当作网络中断，交回状态机等待恢复。
+            var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            var timedOut = false;
+            var timer = setTimeout(function() {
+                timedOut = true;
+                if (ctrl) ctrl.abort();
+            }, chunkTimeoutMs);
+
+            var opts = {method: 'POST', body: formData};
+            if (ctrl) opts.signal = ctrl.signal;
+
+            return fetch(chunkUrl, opts)
+                .then(function(resp) {
+                    clearTimeout(timer);
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                })
+                ['catch'](function(err) {
+                    clearTimeout(timer);
+                    if (timedOut) throw new Error('请求超时');
+                    throw err;
+                });
+        }
+
+        function finalize() {
+            percentEl.textContent = '合并中...';
+            var sendComplete = function(contentHash) {
+                var body = extraBody();
+                body.file_hash = uploadId;
+                body.filename = file.name;
+                body.path = dirPath;
+                body.chunk_count = chunkCount;
+                body.file_size = fileSize;
+                if (contentHash) body.content_hash = contentHash;
+                return fetch(ends.complete, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(body)
+                })
+                .then(function(r) { return r.json(); })
+                .then(function(result) {
+                    if (!result || !result.success) {
+                        throw new Error((result && result.error) || '合并分块失败');
+                    }
+                    state = 'done';
+                    clearStateClasses();
+                    item.classList.add('success');
+                    setBar(100);
+                    percentEl.textContent = '✓';
+                    renderActions();
+                    onDone();
+                });
+            };
+
+            if (!verifyContent) {
+                return sendComplete(null);
+            }
+            return calculateFileHash(file, function(done, all) {
+                var p = all > 0 ? Math.floor(done / all * 100) : 100;
+                percentEl.textContent = '校验 ' + p + '%';
+            }).then(function(contentHash) {
+                if (state === 'cancelled') return null;
+                return sendComplete(contentHash);
+            });
+        }
+
+        // 串行推进：每传完一块检查一次状态，暂停/中断就停在原地
+        function runLoop() {
+            var myEpoch = ++loopEpoch;
+
+            function isStale() {
+                return myEpoch !== loopEpoch;
+            }
+
+            function step(chunkIndex) {
+                if (isStale()) return;
+                if (state === 'cancelled') return;
+                if (state === 'paused') {
+                    percentEl.textContent = '已暂停 ' + uploadedTotal + '/' + chunkCount;
+                    return;
+                }
+                // 中断态不继续推进，等 resume() 或网络恢复事件唤醒
+                if (state === 'interrupted') return;
+                if (chunkIndex >= chunkCount) {
+                    finalize()['catch'](handleChunkError);
+                    return;
+                }
+                // 跳过服务端已有的块
+                while (chunkIndex < chunkCount && uploadedChunks.indexOf(chunkIndex) >= 0) {
+                    chunkIndex++;
+                }
+                if (chunkIndex >= chunkCount) {
+                    finalize()['catch'](handleChunkError);
+                    return;
+                }
+                sendChunk(chunkIndex)
+                    .then(function() {
+                        if (isStale()) return;      // 已被新一轮接管，别重复推进
+                        if (state === 'cancelled') return;
+                        if (state === 'interrupted') return;
+                        if (state === 'paused') return;
+                        // 记下已传块，避免后续循环重复传同一块
+                        if (uploadedChunks.indexOf(chunkIndex) < 0) {
+                            uploadedChunks.push(chunkIndex);
+                        }
+                        uploadedTotal++;
+                        reportProgress(uploadedTotal);
+                        step(chunkIndex + 1);
+                    })
+                    ['catch'](function(err) {
+                        if (isStale()) return;
+                        handleChunkError(err);
+                    });
+            }
+            step(0);
+        }
+
+        // 断网：立刻转到中断态并露出"继续"按钮（用户已暂停的不动）
+        function onNetworkOffline() {
+            if (state !== 'running') return;
+            interrupt('网络已断开');
+        }
+
+        // 网络恢复：自动从断点继续（用户主动暂停的不自动唤醒）
+        function onNetworkOnline() {
+            if (state !== 'interrupted') return;
+            percentEl.textContent = '网络已恢复，正在续传...';
+            resume();
+        }
+
+        renderActions();
+        percentEl.textContent = '上传中...';
+        probe().then(function() {
+            if (state === 'running') runLoop();
+        })['catch'](handleChunkError);
+
+        var task = {
+            pause: pause,
+            resume: resume,
+            cancel: cancel,
+            onNetworkOffline: onNetworkOffline,
+            onNetworkOnline: onNetworkOnline,
+            getState: function() { return state; }
+        };
+        // 自注册到全局网络事件分发器，断网恢复后能自动续传
+        registerUploadTask(task);
+        return task;
+    }
+
+    // 全局网络事件分发：断网时把所有进行中的任务标为中断，
+    // 恢复时自动续传。用统一出口，避免每个任务各挂一个监听。
+    var _activeUploadTasks = [];
+    (function() {
+        function register(task) {
+            _activeUploadTasks.push(task);
+            // 已经结束的任务及时剔除，避免数组无限增长
+            if (_activeUploadTasks.length > 64) {
+                _activeUploadTasks = _activeUploadTasks.filter(function(t) {
+                    var s = t.getState();
+                    return s !== 'done' && s !== 'cancelled' && s !== 'error';
+                });
+            }
+        }
+        window.registerUploadTask = register;
+
+        function broadcast(method) {
+            var alive = [];
+            for (var i = 0; i < _activeUploadTasks.length; i++) {
+                var t = _activeUploadTasks[i];
+                try {
+                    if (typeof t[method] === 'function') t[method]();
+                } catch (e) { /* 单个任务出错不影响其它任务 */ }
+                var s = t.getState();
+                if (s !== 'done' && s !== 'cancelled' && s !== 'error') alive.push(t);
+            }
+            _activeUploadTasks = alive;
+        }
+
+        // 断网：立刻标记中断，不用等 fetch 报错或超时，用户马上能看到"继续"按钮
+        window.addEventListener('offline', function() {
+            broadcast('onNetworkOffline');
+        });
+
+        // 恢复：自动从断点续传
+        window.addEventListener('online', function() {
+            broadcast('onNetworkOnline');
+        });
+    })();
     
     function uploadFiles(files) {
         var progressContainer = document.getElementById('upload-progress');
         progressContainer.innerHTML = '';
         progressContainer.classList.add('active');
         
-        var CHUNK_SIZE = 10 * 1024 * 1024;
-        var LARGE_FILE_THRESHOLD = 100 * 1024 * 1024; // >100MB 跳过内容哈希
+        var verifyEl = document.getElementById('upload-verify-content');
+        var verifyContent = !!(verifyEl && verifyEl.checked);
         
-        var uploadPromises = [];
-        for (var i = 0; i < files.length; i++) {
-            (function(file) {
-                uploadPromises.push(new Promise(function(resolve, reject) {
-                    var progressItem = document.createElement('div');
-                    progressItem.className = 'progress-item';
-                    progressItem.innerHTML = 
-                        '<span class="progress-filename">' + escapeHtml(file.name) + '</span>' +
-                        '<div class="progress-bar-container">' +
-                        '<div class="progress-bar" style="width: 0%"></div>' +
-                        '</div>' +
-                        '<span class="progress-percent">准备中...</span>';
-                    progressContainer.appendChild(progressItem);
-                    
-                    var progressBar = progressItem.querySelector('.progress-bar');
-                    var progressPercent = progressItem.querySelector('.progress-percent');
-                    
-                    var fileSize = file.size;
-                    var chunkCount = Math.ceil(fileSize / CHUNK_SIZE);
-                    
-                    // 超大文件跳过耗时的内容哈希，使用快速哈希保持断点续传能力
-                    var hashPromise;
-                    if (fileSize > LARGE_FILE_THRESHOLD) {
-                        if (typeof MD5 !== 'undefined') {
-                            var fastHash = new MD5().update(file.name + fileSize + Date.now()).digest('hex');
-                        } else {
-                            var s = file.name + fileSize + Date.now(), h = 0;
-                            for (var j = 0; j < s.length; j++) { h = ((h << 5) - h + s.charCodeAt(j)) | 0; }
-                            var fastHash = h.toString(16);
-                        }
-                        hashPromise = Promise.resolve(fastHash);
-                    } else {
-                        hashPromise = calculateFileHash(file);
-                    }
-                    
-                    hashPromise
-                        .then(function(hash) {
-                            progressPercent.textContent = '上传中...';
-                            return fetch('/api/upload/chunk_info', {
-                                method: 'POST',
-                                headers: {'Content-Type': 'application/json'},
-                                body: JSON.stringify({file_hash: hash, filename: file.name, chunk_count: chunkCount, path: currentPath})
-                            })
-                            .then(function(infoResponse) { return infoResponse.json(); })
-                            .then(function(infoData) {
-                                var uploadedChunks = infoData.uploaded_chunks || [];
-                                var alreadyUploaded = uploadedChunks.length;
-                                
-                                var uploadNextChunk = function(chunkIndex) {
-                                    if (chunkIndex >= chunkCount) {
-                                        return fetch('/api/upload/complete', {
-                                            method: 'POST',
-                                            headers: {'Content-Type': 'application/json'},
-                                            body: JSON.stringify({file_hash: hash, filename: file.name, path: currentPath})
-                                        })
-                                        .then(function() {
-                                            progressBar.style.width = '100%';
-                                            progressPercent.textContent = '✓';
-                                            resolve();
-                                        });
-                                    }
-                                    
-                                    if (uploadedChunks.indexOf(chunkIndex) >= 0) {
-                                        return uploadNextChunk(chunkIndex + 1);
-                                    }
-                                    
-                                    var start = chunkIndex * CHUNK_SIZE;
-                                    var end = Math.min(start + CHUNK_SIZE, fileSize);
-                                    var chunk = file.slice(start, end);
-                                    
-                                    var formData = new FormData();
-                                    formData.append('path', currentPath);
-                                    formData.append('file_hash', hash);
-                                    formData.append('chunk_index', chunkIndex);
-                                    formData.append('chunk', chunk);
-                                    
-                                    return fetch('/api/upload/chunk', {
-                                        method: 'POST',
-                                        body: formData
-                                    })
-                                    .then(function() {
-                                        var progress = ((alreadyUploaded + chunkIndex + 1) / chunkCount) * 100;
-                                        progressBar.style.width = progress + '%';
-                                        progressPercent.textContent = Math.round(progress) + '%';
-                                        return uploadNextChunk(chunkIndex + 1);
-                                    });
-                                };
-                                
-                                return uploadNextChunk(0);
-                            });
-                        })
-                        ['catch'](function(error) {
-                            progressPercent.textContent = '✗';
-                            reject(error);
-                        });
-                }));
-            })(files[i]);
-        }
+        var totalFiles = files.length;
+        var doneFiles = 0;
+        var failedFiles = 0;
+        var settled = false;
         
-        Promise.all(uploadPromises)
-            .then(function() {
+        var settledCount = function() { return doneFiles + failedFiles; };
+        
+        function finish() {
+            if (settled) return;
+            if (settledCount() < totalFiles) return;
+            settled = true;
+            if (doneFiles > 0 && failedFiles === 0) {
                 showNotification('上传成功', 'success');
+            } else if (doneFiles > 0) {
+                showNotification('完成 ' + doneFiles + ' 个，失败/取消 ' + failedFiles + ' 个', 'warning');
+            }
+            if (doneFiles > 0) {
                 setTimeout(function() {
                     closeModal();
                     loadFiles();
-                }, 500);
-            })
-            ['catch'](function(error) {
-                var errMsg = error && error.message ? error.message : (typeof error === 'string' ? error : '未知错误');
-                showNotification('上传失败: ' + errMsg, 'error');
+                }, 800);
+            }
+        }
+        
+        // 串行队列：一个文件结束再开下一个，每个文件有自己的暂停/继续/取消
+        var queueIndex = 0;
+        function nextFile() {
+            if (queueIndex >= totalFiles) {
+                finish();
+                return;
+            }
+            var file = files[queueIndex++];
+            
+            createUploadTask({
+                file: file,
+                container: progressContainer,
+                dirPath: currentPath,
+                displayName: file.name,
+                verifyContent: verifyContent,
+                chunkUrl: '/api/upload/chunk',
+                ends: {
+                    chunk_info: '/api/upload/chunk_info',
+                    complete: '/api/upload/complete',
+                    abort: '/api/upload/abort'
+                },
+                extraBody: function() { return {}; },
+                onDone: function() {
+                    doneFiles++;
+                    nextFile();
+                },
+                onError: function(error) {
+                    failedFiles++;
+                    if (!(error && error.message === '已取消')) {
+                        var errMsg = error && error.message ? error.message
+                            : (typeof error === 'string' ? error : '未知错误');
+                        showNotification(file.name + ' 上传失败: ' + errMsg, 'error');
+                    }
+                    nextFile();
+                }
             });
+        }
+        
+        nextFile();
     }
     
     function showCreateFolderModal() {
@@ -4036,11 +4478,21 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         return iconMap[ext] || '📄';
     }
     
-    function calculateFileHash(file) {
+    // 续传键：只哈希「文件名+大小+修改时间+目标目录」这几十个字节，
+    // 瞬间完成。同一文件重试时三者都不变，所以断点续传照常生效；
+    // 不必读整个文件内容，大文件上传前的长时间停顿就没有了。
+    function makeUploadId(file, dirPath) {
+        var seed = file.name + '|' + file.size + '|' + (file.lastModified || 0) + '|' + (dirPath || '');
+        return new MD5().update(seed).digest('hex');
+    }
+    
+    // 计算文件内容 MD5（可选，用于上传后完整性校验）
+    // onProgress(已读字节, 总字节) 用于把"校验文件 xx%"显示出来
+    function calculateFileHash(file, onProgress) {
         return new Promise(function(resolve, reject) {
             // 大文件（>10MB）使用分块读取避免手机内存溢出
             if (file.size > 10 * 1024 * 1024) {
-                calculateFileHashChunked(file, resolve, reject);
+                calculateFileHashChunked(file, resolve, reject, onProgress);
                 return;
             }
             var reader = new FileReader();
@@ -4050,6 +4502,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                     var md5 = new MD5();
                     md5.update(arrayBuffer);
                     var hash = md5.digest('hex');
+                    if (onProgress) onProgress(file.size, file.size);
                     resolve(hash);
                 } catch (err) {
                     reject(err);
@@ -4063,8 +4516,8 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     }
     
     // 分块读取文件计算MD5，避免手机内存溢出
-    function calculateFileHashChunked(file, resolve, reject) {
-        var CHUNK_READ_SIZE = 2 * 1024 * 1024; // 2MB每块
+    function calculateFileHashChunked(file, resolve, reject, onProgress) {
+        var CHUNK_READ_SIZE = 4 * 1024 * 1024; // 4MB每块
         var md5 = new MD5();
         var offset = 0;
         var reader = new FileReader();
@@ -4077,9 +4530,12 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                     md5.update(arrayBuffer);
                     offset += CHUNK_READ_SIZE;
                     if (offset < file.size) {
-                        readNextChunk();
+                        if (onProgress) onProgress(Math.min(offset, file.size), file.size);
+                        // 让出主线程，否则进度提示刷不出来
+                        setTimeout(readNextChunk, 0);
                     } else {
                         var hash = md5.digest('hex');
+                        if (onProgress) onProgress(file.size, file.size);
                         resolve(hash);
                     }
                 } catch (err) {
@@ -4092,6 +4548,13 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             reader.readAsArrayBuffer(slice);
         }
         readNextChunk();
+    }
+    
+    function formatBytes(n) {
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+        return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
     }
     
     function loadDirectoryTree(treeId, inputId, displayId, currentPath, isAdmin) {
@@ -4319,7 +4782,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             '<div class="header-left">' +
             '<span style="font-size:24px;">🔐</span>' +
             '<h1>管理员文件管理器</h1>' +
-            '<span class="version-badge" id="app-version">v1.1.0</span>' +
+            '<span class="version-badge" id="app-version">v1.1.5</span>' +
             '</div>' +
             '<div class="header-center">' +
             '<div class="search-box">' +
@@ -4726,6 +5189,10 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
             '<div class="upload-icon">📂</div>' +
             '<p>点击选择文件夹上传<br><small>支持文件夹及其子文件夹上传</small></p>' +
             '</div>' +
+            '<label class="verify-option">' +
+            '<input type="checkbox" id="admin-upload-verify-content">' +
+            ' 上传后校验文件完整性<small>（需读一遍文件，大文件会明显变慢）</small>' +
+            '</label>' +
             '<input type="file" id="admin-upload-input" class="hidden" multiple>' +
             '<input type="file" id="admin-folder-upload-input" class="hidden" multiple directory webkitdirectory mozdirectory>' +
             '<div class="upload-progress" id="admin-upload-progress"></div>';
@@ -4843,82 +5310,74 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         .catch(function() { return []; });
     }
     
+    // 管理员文件夹上传：走分块队列以获得 暂停/继续/取消 能力
     function adminUploadFilesWithPaths(files) {
         var progressContainer = document.getElementById('admin-upload-progress');
         progressContainer.innerHTML = '';
         progressContainer.classList.add('active');
         
-        var totalFiles = files.length;
-        var uploadedFiles = 0;
+        var verifyEl = document.getElementById('admin-upload-verify-content');
+        var verifyContent = !!(verifyEl && verifyEl.checked);
         
-        files.forEach(function(item, index) {
+        var totalFiles = files.length;
+        var doneFiles = 0;
+        var failedFiles = 0;
+        var settled = false;
+        
+        function finish() {
+            if (settled) return;
+            if (doneFiles + failedFiles < totalFiles) return;
+            settled = true;
+            if (doneFiles > 0) {
+                setTimeout(function() {
+                    closeModal();
+                    adminNavigate(adminCurrentPath);
+                }, 800);
+            }
+        }
+        
+        var queueIndex = 0;
+        function nextFile() {
+            if (queueIndex >= totalFiles) {
+                finish();
+                return;
+            }
+            var item = files[queueIndex++];
             var file = item.file;
             var relativePath = item.relativePath;
             
-            var progressItem = document.createElement('div');
-            progressItem.className = 'progress-item';
-            progressItem.innerHTML = 
-                '<span class="progress-filename">' + relativePath + '</span>' +
-                '<div class="progress-bar-container">' +
-                '<div class="progress-bar" style="width: 0%"></div>' +
-                '</div>' +
-                '<span class="progress-status">等待上传...</span>';
-            progressContainer.appendChild(progressItem);
-            
-            var formData = new FormData();
-            formData.append('file', file);
-            formData.append('path', adminCurrentPath);
-            formData.append('relative_path', relativePath);
-            formData.append('password', adminPassword);
-            
-            var xhr = new XMLHttpRequest();
-            xhr.open('POST', '/api/admin/upload', true);
-            
-            xhr.upload.addEventListener('progress', function(e) {
-                if (e.lengthComputable) {
-                    var percent = Math.round((e.loaded / e.total) * 100);
-                    progressItem.querySelector('.progress-bar').style.width = percent + '%';
-                    progressItem.querySelector('.progress-status').textContent = percent + '%';
+            createUploadTask({
+                file: file,
+                container: progressContainer,
+                dirPath: adminCurrentPath,
+                displayName: relativePath,
+                verifyContent: verifyContent,
+                chunkUrl: '/api/admin/upload/chunk',
+                ends: {
+                    chunk_info: '/api/admin/upload/chunk_info',
+                    complete: '/api/admin/upload/complete',
+                    abort: '/api/admin/upload/abort'
+                },
+                extraBody: function() {
+                    return { password: adminPassword, relative_path: relativePath };
+                },
+                onDone: function() {
+                    doneFiles++;
+                    nextFile();
+                },
+                onError: function(error) {
+                    failedFiles++;
+                    if (!(error && error.message === '已取消')) {
+                        var errMsg = error && error.message ? error.message
+                            : (typeof error === 'string' ? error : '未知错误');
+                        showNotification(relativePath + ' ' + errMsg, 'error');
+                    }
+                    nextFile();
                 }
             });
-            
-            xhr.addEventListener('load', function() {
-                uploadedFiles++;
-                if (xhr.status === 200) {
-                    progressItem.querySelector('.progress-status').textContent = '✓ 上传完成';
-                    progressItem.classList.add('success');
-                } else {
-                    var errMsg = '上传失败';
-                    try { var errData = JSON.parse(xhr.responseText); if (errData.error) errMsg = errData.error; } catch(e) {}
-                    progressItem.querySelector('.progress-status').textContent = '✗ ' + errMsg;
-                    progressItem.classList.add('error');
-                    showNotification(relativePath + ' ' + errMsg, 'error');
-                }
-                
-                if (uploadedFiles === totalFiles) {
-                    setTimeout(function() {
-                        closeModal();
-                        adminNavigate(adminCurrentPath);
-                    }, 1000);
-                }
-            });
-            
-            xhr.addEventListener('error', function() {
-                uploadedFiles++;
-                progressItem.querySelector('.progress-status').textContent = '✗ 网络错误';
-                progressItem.classList.add('error');
-                showNotification(relativePath + ' 网络错误，上传失败', 'error');
-                
-                if (uploadedFiles === totalFiles) {
-                    setTimeout(function() {
-                        closeModal();
-                        adminNavigate(adminCurrentPath);
-                    }, 1000);
-                }
-            });
-            
-            xhr.send(formData);
-        });
+        }
+        
+        nextFile();
     }
     
     function adminUploadFiles(files) {
@@ -4926,9 +5385,10 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         progressContainer.innerHTML = '';
         progressContainer.classList.add('active');
         
-        var CHUNK_SIZE = 10 * 1024 * 1024;
+        var verifyEl = document.getElementById('admin-upload-verify-content');
+        var verifyContent = !!(verifyEl && verifyEl.checked);
         
-        // 检查重复文件
+        // 检查重复文件后再开始，避免传完才报已存在
         var fileNames = [];
         for (var i = 0; i < files.length; i++) {
             fileNames.push(files[i].name);
@@ -4936,103 +5396,75 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
         
         checkAdminFilesExist(adminCurrentPath, fileNames).then(function(existingFiles) {
             if (existingFiles.length > 0) {
-                showNotification('发现 ' + existingFiles.length + ' 个重复文件，已跳过: ' + existingFiles.join(', '), 'warning');
-                var filteredFiles = files.filter(function(f) {
+                showNotification('发现 ' + existingFiles.length + ' 个重复文件，已跳过', 'warning');
+                files = Array.prototype.filter.call(files, function(f) {
                     return existingFiles.indexOf(f.name) === -1;
                 });
-                if (filteredFiles.length === 0) return;
-                files = filteredFiles;
             }
+            if (files.length === 0) return;
+            startAdminUpload(files);
+        })['catch'](function() {
             startAdminUpload(files);
         });
         
-        var startAdminUpload = function(files) {
-        var uploadFile = function(index) {
-            if (index >= files.length) {
+        function startAdminUpload(list) {
+            var totalFiles = list.length;
+            var doneFiles = 0;
+            var failedFiles = 0;
+            var settled = false;
+            
+            function finish() {
+                if (settled) return;
+                if (doneFiles + failedFiles < totalFiles) return;
+                settled = true;
                 closeModal();
-                showNotification('所有文件上传完成', 'success');
-                adminNavigate(adminCurrentPath);
-                return;
-            }
-            
-            var file = files[index];
-            var progressItem = document.createElement('div');
-            progressItem.className = 'progress-item';
-            progressItem.innerHTML = 
-                '<span class="progress-filename">' + escapeHtml(file.name) + '</span>' +
-                '<div class="progress-bar-container">' +
-                '<div class="progress-bar" style="width: 0%"></div>' +
-                '</div>' +
-                '<span class="progress-percent">0%</span>';
-            progressContainer.appendChild(progressItem);
-            
-            var progressBar = progressItem.querySelector('.progress-bar');
-            var progressPercent = progressItem.querySelector('.progress-percent');
-            
-            var fileSize = file.size;
-            var chunkCount = Math.ceil(fileSize / CHUNK_SIZE);
-            
-            var fileHash;
-            if (MD5) {
-                fileHash = new MD5().update(file.name + Date.now()).digest('hex').substring(0, 16);
-            } else {
-                var hashStr = file.name + Date.now();
-                var hash = 0;
-                for (var j = 0; j < hashStr.length; j++) {
-                    hash = ((hash << 5) - hash + hashStr.charCodeAt(j)) | 0;
+                if (doneFiles > 0) {
+                    showNotification('上传完成 ' + doneFiles + ' 个文件', 'success');
+                    adminNavigate(adminCurrentPath);
                 }
-                fileHash = hash.toString(16);
             }
             
-            var uploadChunk = function(chunkIndex) {
-                if (chunkIndex >= chunkCount) {
-                    fetch('/api/admin/upload/complete', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({password: adminPassword, file_hash: fileHash, filename: file.name, path: adminCurrentPath})
-                    })
-                    .then(function() {
-                        progressBar.style.width = '100%';
-                        progressPercent.textContent = '✓';
-                        uploadFile(index + 1);
-                    });
+            // 串行队列：每个文件独立 暂停/继续/取消
+            var queueIndex = 0;
+            function nextFile() {
+                if (queueIndex >= totalFiles) {
+                    finish();
                     return;
                 }
+                var file = list[queueIndex++];
                 
-                var start = chunkIndex * CHUNK_SIZE;
-                var end = Math.min(start + CHUNK_SIZE, fileSize);
-                var chunk = file.slice(start, end);
-                
-                var formData = new FormData();
-                formData.append('password', adminPassword);
-                formData.append('path', adminCurrentPath);
-                formData.append('file_hash', fileHash);
-                formData.append('filename', file.name);
-                formData.append('chunk_index', chunkIndex);
-                formData.append('chunk', chunk);
-                
-                fetch('/api/admin/upload/chunk', {
-                    method: 'POST',
-                    body: formData
-                })
-                .then(function() {
-                    var progress = ((chunkIndex + 1) / chunkCount) * 100;
-                    progressBar.style.width = progress + '%';
-                    progressPercent.textContent = Math.round(progress) + '%';
-                    uploadChunk(chunkIndex + 1);
-                })
-                ['catch'](function(error) {
-                    progressPercent.textContent = '✗';
-                    uploadFile(index + 1);
+                createUploadTask({
+                    file: file,
+                    container: progressContainer,
+                    dirPath: adminCurrentPath,
+                    displayName: file.name,
+                    verifyContent: verifyContent,
+                    chunkUrl: '/api/admin/upload/chunk',
+                    ends: {
+                        chunk_info: '/api/admin/upload/chunk_info',
+                        complete: '/api/admin/upload/complete',
+                        abort: '/api/admin/upload/abort'
+                    },
+                    extraBody: function() { return { password: adminPassword }; },
+                    onDone: function() {
+                        doneFiles++;
+                        nextFile();
+                    },
+                    onError: function(error) {
+                        failedFiles++;
+                        if (!(error && error.message === '已取消')) {
+                            var errMsg = error && error.message ? error.message
+                                : (typeof error === 'string' ? error : '未知错误');
+                            showNotification(file.name + ' 上传失败: ' + errMsg, 'error');
+                        }
+                        nextFile();
+                    }
                 });
-            };
+            }
             
-            uploadChunk(0);
-        };
-        
-        uploadFile(0);
-    };  // end startAdminUpload
-}  // end adminUploadFiles
+            nextFile();
+        }
+    }
     
     function showAdminBatchMoveModal() {
         modalData.type = 'admin_batch_move';
@@ -5205,7 +5637,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
     });
     
     // =========== 版本号：从后端 /api/version 拉取（唯一数据源 app.py 的 APP_VERSION） ===========
-    window.APP_VERSION = '1.1.0';
+    window.APP_VERSION = '1.1.5';
     function loadAppVersion() {
         fetch('/api/version')
             .then(function(r) { return r.json(); })
@@ -5218,7 +5650,7 @@ input[type="checkbox"]{width:18px;height:18px;accent-color:#ff9500;cursor:pointe
                     });
                 }
             })
-            .catch(function() { /* 拉取失败时保留页面内置的 v1.1.0 */ });
+            .catch(function() { /* 拉取失败时保留页面内置的 v1.1.5 */ });
     }
     loadAppVersion();
 

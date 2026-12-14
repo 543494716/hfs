@@ -17,9 +17,9 @@ ADMIN_PASSWORD_FILE = 'hfs_admin_password.hash'
 def get_app_version():
     try:
         import app as _app
-        return getattr(_app, 'APP_VERSION', '1.1.0')
+        return getattr(_app, 'APP_VERSION', '1.1.5')
     except Exception:
-        return '1.1.0'
+        return '1.1.5'
 
 APP_VERSION = get_app_version()
 

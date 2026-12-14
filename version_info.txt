@@ -2,8 +2,8 @@
 # 修改版本号时，需与 app.py 的 APP_VERSION 保持一致
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 1, 0, 0),
-    prodvers=(1, 1, 0, 0),
+    filevers=(1, 1, 5, 0),
+    prodvers=(1, 1, 5, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'HFS'),
           StringStruct('FileDescription', 'HFS 文件管理器'),
-          StringStruct('FileVersion', '1.1.0.0'),
+          StringStruct('FileVersion', '1.1.5.0'),
           StringStruct('InternalName', 'HFSManager'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 HFS'),
           StringStruct('OriginalFilename', 'HFSManager.exe'),
           StringStruct('ProductName', 'HFS 文件管理器'),
-          StringStruct('ProductVersion', '1.1.0.0')
+          StringStruct('ProductVersion', '1.1.5.0')
         ]
       )
     ]),

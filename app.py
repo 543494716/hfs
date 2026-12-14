@@ -32,7 +32,7 @@ app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
 
 # 应用版本号（唯一数据源）：Web 端 /api/version 与 exe GUI 均从这里读取
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.1.5'
 
 shared_dir = '.'
 PASSWORD_FILE = 'hfs_password.hash'
@@ -783,12 +783,7 @@ def api_download_single(file_path=None):
     # 显式设置 mimetype，避免 Flask 对 .apk 猜测为浏览器可内联的类型而无法正常下载
     ext = os.path.splitext(full_path)[1].lower()
     mimetype = 'application/vnd.android.package-archive' if ext == '.apk' else None
-    return send_file(
-        full_path,
-        as_attachment=True,
-        download_name=os.path.basename(full_path),
-        mimetype=mimetype,
-    )
+    return _serve_file_with_range(full_path, os.path.basename(full_path), mimetype)
 
 
 def _sum_files_size(files, base_path):
@@ -923,6 +918,72 @@ def _parse_range_header(range_header, size):
     if size <= 0 or start < 0 or start >= size or start > end:
         return None
     return start, min(end, size - 1)
+
+
+def _serve_file_with_range(full_path, download_name, mimetype):
+    """流式发送单个文件，显式支持 Range 断点续传（206 / 416）。
+
+    与"下载已打包 zip"的 api_download_batch_download 保持一致：文本类响应
+    一律声明 Accept-Ranges: bytes，浏览器/下载器中断后才能从断点继续。
+    """
+    try:
+        file_size = os.path.getsize(full_path)
+    except OSError:
+        return jsonify({'error': '文件已失效'}), 410
+
+    rng = _parse_range_header(request.headers.get('Range'), file_size)
+    if rng is None:
+        resp = Response('', mimetype=mimetype or 'application/octet-stream', status=416)
+        resp.headers['Content-Range'] = 'bytes */%d' % file_size
+        return resp
+
+    if rng is False:
+        start, end = 0, file_size - 1
+    else:
+        start, end = rng
+
+    # 用闭区间 -1 的 0 字节文件：没有内容可读，直接给空响应
+    if file_size <= 0:
+        resp = Response(b'', mimetype=mimetype or 'application/octet-stream', status=200)
+        resp.headers['Content-Disposition'] = 'attachment; filename="%s"' % download_name
+        resp.headers['Accept-Ranges'] = 'bytes'
+        resp.headers['Content-Length'] = '0'
+        return resp
+
+    def generate(offset, length):
+        with open(full_path, 'rb') as f:
+            if offset:
+                f.seek(offset)
+            remaining = length
+            try:
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+            except GeneratorExit:
+                raise
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+
+    headers = {
+        'Content-Disposition': 'attachment; filename="%s"' % download_name,
+        'Accept-Ranges': 'bytes',
+    }
+    if rng is False:
+        resp = Response(generate(0, file_size), mimetype=mimetype or 'application/octet-stream', headers=headers)
+        resp.headers['Content-Length'] = str(file_size)
+    else:
+        resp = Response(
+            generate(start, end - start + 1),
+            mimetype=mimetype or 'application/octet-stream',
+            status=206,
+            headers=headers,
+        )
+        resp.headers['Content-Range'] = 'bytes %d-%d/%d' % (start, end, file_size)
+        resp.headers['Content-Length'] = str(end - start + 1)
+    return resp
 
 
 def _mark_aborted_if_not_downloaded(task_id):
@@ -1087,12 +1148,7 @@ def api_admin_download_single():
     # 显式设置 mimetype，避免 Flask 对 .apk 猜测为浏览器可内联的类型而无法正常下载
     ext = os.path.splitext(full_path)[1].lower()
     mimetype = 'application/vnd.android.package-archive' if ext == '.apk' else None
-    return send_file(
-        full_path,
-        as_attachment=True,
-        download_name=os.path.basename(full_path),
-        mimetype=mimetype,
-    )
+    return _serve_file_with_range(full_path, os.path.basename(full_path), mimetype)
 
 
 @app.route('/api/admin/download/batch', methods=['POST'])
@@ -1150,6 +1206,160 @@ def api_upload():
     return jsonify({'success': True})
 
 
+def _collect_uploaded_chunks(upload_dir):
+    """列出临时目录里已收到的分块下标（只认 chunk_<整数>）。"""
+    uploaded = []
+    if not os.path.exists(upload_dir):
+        return uploaded
+    for name in os.listdir(upload_dir):
+        if not name.startswith('chunk_'):
+            continue
+        try:
+            uploaded.append(int(name[len('chunk_'):]))
+        except ValueError:
+            continue
+    uploaded.sort()
+    return uploaded
+
+
+# 上传临时分块的保留时长（秒）。用户暂停上传时故意保留分块以便续传，
+# 但关掉页面就再没人来续传了，必须靠过期清理回收，否则磁盘会被慢慢吃满。
+_UPLOAD_TEMP_MAX_AGE = 24 * 60 * 60
+
+# 上传临时目录的数量上限：只保留最新的若干个续传目录。
+# 光靠过期时间不够——一天之内可以积累几十个中断的上传，每个都占着几百 MB。
+_UPLOAD_TEMP_KEEP_COUNT = 3
+
+# "可能仍在传输中"的保护窗口（秒）：这段时间内写过文件的目录不参与数量裁剪。
+# 没有这道保护，多文件排队上传时，裁掉的可能正是另一个文件正在写的目录，
+# 该文件会因缺块而重传。正常传输时每块间隔远小于这个窗口，所以不影响清理效果。
+_UPLOAD_TEMP_ACTIVE_SECONDS = 5 * 60
+
+
+def _upload_dir_last_active(entry):
+    """目录的最后活动时间：目录内最新文件的 mtime。
+
+    暂停上传期间不再写入，这个时间就停住了，正好用来判断"多久没动了"。
+    """
+    newest = entry.stat().st_mtime
+    try:
+        for sub in os.scandir(entry.path):
+            try:
+                newest = max(newest, sub.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return newest
+
+
+def _cleanup_upload_dirs():
+    """回收上传临时目录：先按过期时间删，再按数量只保留最新 N 个。
+
+    两个调用点：每收到一个分块时、每次上传合并完成时。
+    不额外开清理线程，避免和上传主流程抢锁。
+    """
+    if not os.path.isdir(UPLOAD_TEMP_DIR):
+        return
+    now = time.time()
+    try:
+        entries = [e for e in os.scandir(UPLOAD_TEMP_DIR) if e.is_dir()]
+    except OSError:
+        return
+
+    # 1) 过期清理：很久没动过的直接删
+    idle = []
+    for entry in entries:
+        try:
+            last = _upload_dir_last_active(entry)
+        except OSError:
+            continue
+        if now - last > _UPLOAD_TEMP_MAX_AGE:
+            shutil.rmtree(entry.path, ignore_errors=True)
+        elif now - last < _UPLOAD_TEMP_ACTIVE_SECONDS:
+            # 正在传输：完全不参与数量裁剪，也不占配额。
+            # 否则它会把某个可续传的进度挤掉，而它自己传完就删了，白丢一份进度。
+            continue
+        else:
+            idle.append((last, entry))
+
+    # 2) 数量清理：安静的目录按最后活动时间倒序，只留最新 N 个
+    if len(idle) <= _UPLOAD_TEMP_KEEP_COUNT:
+        return
+    idle.sort(key=lambda x: x[0], reverse=True)
+    for _last, entry in idle[_UPLOAD_TEMP_KEEP_COUNT:]:
+        shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _safe_upload_dir(upload_dir):
+    """只允许操作 UPLOAD_TEMP_DIR 下的目录，防止 file_hash 被构造成 ../ 越界删除。"""
+    root = os.path.abspath(UPLOAD_TEMP_DIR)
+    target = os.path.abspath(upload_dir)
+    if target != root and not target.startswith(root + os.sep):
+        return None
+    if target == root:
+        return None
+    return target
+
+
+def _merge_upload_chunks(upload_dir, target_file, file_hash, chunk_count, file_size,
+                         content_hash=None):
+    """把临时分块按顺序合并成目标文件，并校验完整性。
+
+    校验分三层：
+      1. 分块连续性（0..N-1 不能有缺口）
+      2. 文件总字节数是否与 file_size 一致
+      3. 内容 MD5 —— 只有客户端显式传 content_hash 时才做（可选，要读全文件）
+
+    file_hash 只是断点续传的标识（前端用文件名+大小+修改时间生成），
+    不是内容哈希，绝不能拿它当内容校验基准。
+    返回 (ok, error_message)。
+    """
+    if not os.path.isdir(upload_dir):
+        return False, '上传目录不存在，请重新上传'
+
+    uploaded = _collect_uploaded_chunks(upload_dir)
+    if not uploaded:
+        return False, '没有收到任何分块'
+
+    # 先查连续性，能直接指出缺的是第几块
+    for expect, actual in enumerate(uploaded):
+        if actual != expect:
+            return False, '分块不连续：缺少第 %d 块' % expect
+
+    if chunk_count and len(uploaded) != chunk_count:
+        return False, '分块不完整：应有 %d 块，实际 %d 块' % (chunk_count, len(uploaded))
+
+    tmp_target = target_file + '.part'
+    try:
+        with open(tmp_target, 'wb') as outfile:
+            for idx in uploaded:
+                with open(os.path.join(upload_dir, 'chunk_%d' % idx), 'rb') as infile:
+                    shutil.copyfileobj(infile, outfile, 1024 * 1024)
+        actual_size = os.path.getsize(tmp_target)
+        if file_size and actual_size != file_size:
+            os.remove(tmp_target)
+            return False, '文件大小校验失败：期望 %d 字节，实际 %d 字节' % (file_size, actual_size)
+        if content_hash:
+            digest = hashlib.md5()
+            with open(tmp_target, 'rb') as f:
+                for block in iter(lambda: f.read(1024 * 1024), b''):
+                    digest.update(block)
+            if digest.hexdigest() != content_hash.lower():
+                os.remove(tmp_target)
+                return False, '文件内容校验失败（哈希不一致），请重新上传'
+        # 先落到 .part 再原子替换，避免中途失败留下半截文件
+        os.replace(tmp_target, target_file)
+    except OSError as e:
+        try:
+            if os.path.exists(tmp_target):
+                os.remove(tmp_target)
+        except OSError:
+            pass
+        return False, '合并分块失败: %s' % e
+    return True, None
+
+
 @app.route('/api/upload/chunk_info', methods=['POST'])
 def api_upload_chunk_info():
     data = request.get_json(force=True)
@@ -1159,19 +1369,27 @@ def api_upload_chunk_info():
     path = data.get('path', '.')
 
     upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
-    uploaded_chunks = []
-
-    if os.path.exists(upload_dir):
-        for f in os.listdir(upload_dir):
-            if f.startswith('chunk_'):
-                try:
-                    idx = int(f.replace('chunk_', ''))
-                    uploaded_chunks.append(idx)
-                except ValueError:
-                    pass
 
     return jsonify({
-        'uploaded_chunks': uploaded_chunks,
+        'uploaded_chunks': _collect_uploaded_chunks(upload_dir),
+        'chunk_count': chunk_count,
+    })
+
+
+@app.route('/api/admin/upload/chunk_info', methods=['POST'])
+def api_admin_upload_chunk_info():
+    """管理员模式的分块探测：与普通模式同结构，额外校验管理员密码。"""
+    data = request.get_json(force=True)
+    password = data.get('password', '')
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    file_hash = data.get('file_hash', '')
+    chunk_count = data.get('chunk_count', 0)
+    upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
+
+    return jsonify({
+        'uploaded_chunks': _collect_uploaded_chunks(upload_dir),
         'chunk_count': chunk_count,
     })
 
@@ -1191,6 +1409,48 @@ def api_upload_chunk():
 
     chunk.save(os.path.join(upload_dir, f'chunk_{chunk_index}'))
 
+    # 顺手回收过期目录（暂停上传后不再有人续传的情况）
+    _cleanup_upload_dirs()
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/upload/abort', methods=['POST'])
+def api_upload_abort():
+    """用户点了"取消"：删除该续传键下的所有临时分块，下次必须从头传。
+
+    与"暂停"区分：暂停只是前端停止发请求，分块留在服务端以便续传。
+    """
+    data = request.get_json(silent=True) or {}
+    file_hash = data.get('file_hash', '')
+    if not file_hash:
+        return jsonify({'success': False, 'error': '缺少 file_hash'}), 400
+
+    upload_dir = _safe_upload_dir(os.path.join(UPLOAD_TEMP_DIR, file_hash))
+    if upload_dir is None:
+        return jsonify({'success': False, 'error': '非法的上传标识'}), 400
+
+    shutil.rmtree(upload_dir, ignore_errors=True)
+    return jsonify({'success': True})
+
+
+@app.route('/api/admin/upload/abort', methods=['POST'])
+def api_admin_upload_abort():
+    """管理员模式的取消上传：与普通模式一致，只是多一道密码校验。"""
+    data = request.get_json(silent=True) or {}
+    password = data.get('password', '')
+    if not verify_admin_password(password):
+        return jsonify({'success': False, 'error': '管理员密码错误'}), 403
+
+    file_hash = data.get('file_hash', '')
+    if not file_hash:
+        return jsonify({'success': False, 'error': '缺少 file_hash'}), 400
+
+    upload_dir = _safe_upload_dir(os.path.join(UPLOAD_TEMP_DIR, file_hash))
+    if upload_dir is None:
+        return jsonify({'success': False, 'error': '非法的上传标识'}), 400
+
+    shutil.rmtree(upload_dir, ignore_errors=True)
     return jsonify({'success': True})
 
 
@@ -1200,6 +1460,14 @@ def api_upload_complete():
     file_hash = data.get('file_hash', '')
     filename = data.get('filename', '')
     path = data.get('path', '.')
+    chunk_count = data.get('chunk_count') or 0
+    file_size = data.get('file_size') or 0
+    # 内容 MD5 可选：前端上传走元数据续传键，默认不做全文件校验
+    content_hash = data.get('content_hash') or (
+        file_hash if data.get('verify_content') else None)
+
+    if not filename:
+        return jsonify({'success': False, 'error': '缺少文件名'}), 400
 
     upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
     target_dir = os.path.join(shared_dir, path)
@@ -1210,19 +1478,26 @@ def api_upload_complete():
 
     os.makedirs(target_dir, exist_ok=True)
 
-    target_file = os.path.join(target_dir, filename)
-    with open(target_file, 'wb') as outfile:
-        chunk_files = sorted(
-            [f for f in os.listdir(upload_dir) if f.startswith('chunk_')],
-            key=lambda x: int(x.replace('chunk_', ''))
-        )
-        for chunk_file in chunk_files:
-            with open(os.path.join(upload_dir, chunk_file), 'rb') as infile:
-                outfile.write(infile.read())
+    # 文件夹上传用 relative_path 保留子目录结构（与 /api/upload 的单次接口一致）
+    relative_path = data.get('relative_path') or ''
+    if relative_path:
+        target_file = os.path.abspath(os.path.join(target_dir, relative_path))
+        if not target_file.startswith(os.path.abspath(shared_dir)):
+            return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+        os.makedirs(os.path.dirname(target_file), exist_ok=True)
+    else:
+        target_file = os.path.join(target_dir, filename)
+
+    ok, error = _merge_upload_chunks(upload_dir, target_file, file_hash, chunk_count,
+                                     file_size, content_hash)
+    if not ok:
+        # 校验失败时保留临时分块，前端重试时能直接续传缺失的部分
+        return jsonify({'success': False, 'error': error}), 400
 
     shutil.rmtree(upload_dir, ignore_errors=True)
 
-    # 上一行的 shutil.rmtree(upload_dir) 已清理本次上传目录，不要再动其它并发上传的目录
+    # 本次上传目录已清理；顺手裁剪其它残留目录，只保留最新的若干个续传进度
+    _cleanup_upload_dirs()
 
     return jsonify({'success': True})
 
@@ -1279,6 +1554,9 @@ def api_admin_upload_chunk():
 
     chunk.save(os.path.join(upload_dir, f'chunk_{chunk_index}'))
 
+    # 顺手回收过期目录（暂停上传后不再有人续传的情况）
+    _cleanup_upload_dirs()
+
     return jsonify({'success': True})
 
 
@@ -1292,6 +1570,14 @@ def api_admin_upload_complete():
     file_hash = data.get('file_hash', '')
     filename = data.get('filename', '')
     path = data.get('path', '.')
+    chunk_count = data.get('chunk_count') or 0
+    file_size = data.get('file_size') or 0
+    # 内容 MD5 可选：前端上传走元数据续传键，默认不做全文件校验
+    content_hash = data.get('content_hash') or (
+        file_hash if data.get('verify_content') else None)
+
+    if not filename:
+        return jsonify({'success': False, 'error': '缺少文件名'}), 400
 
     upload_dir = os.path.join(UPLOAD_TEMP_DIR, file_hash)
     target_dir = resolve_admin_path(path)
@@ -1299,19 +1585,26 @@ def api_admin_upload_complete():
     try:
         os.makedirs(target_dir, exist_ok=True)
 
-        target_file = os.path.join(target_dir, filename)
-        with open(target_file, 'wb') as outfile:
-            chunk_files = sorted(
-                [f for f in os.listdir(upload_dir) if f.startswith('chunk_')],
-                key=lambda x: int(x.replace('chunk_', ''))
-            )
-            for chunk_file in chunk_files:
-                with open(os.path.join(upload_dir, chunk_file), 'rb') as infile:
-                    outfile.write(infile.read())
+        # 文件夹上传用 relative_path 保留子目录结构（与 /api/upload 的单次接口一致）
+        relative_path = data.get('relative_path') or ''
+        if relative_path:
+            target_file = os.path.abspath(os.path.join(target_dir, relative_path))
+            if not target_file.startswith(os.path.abspath(target_dir)):
+                return jsonify({'success': False, 'error': '访问被拒绝'}), 403
+            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+        else:
+            target_file = os.path.join(target_dir, filename)
+
+        ok, error = _merge_upload_chunks(upload_dir, target_file, file_hash, chunk_count,
+                                         file_size, content_hash)
+        if not ok:
+            # 校验失败时保留临时分块，前端重试时能直接续传缺失的部分
+            return jsonify({'success': False, 'error': error}), 400
 
         shutil.rmtree(upload_dir, ignore_errors=True)
 
-        # 上一行的 shutil.rmtree(upload_dir) 已清理本次上传目录，不要再动其它并发上传的目录
+        # 本次上传目录已清理；顺手裁剪其它残留目录，只保留最新的若干个续传进度
+        _cleanup_upload_dirs()
 
         return jsonify({'success': True})
     except PermissionError:
